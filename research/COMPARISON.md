@@ -1264,8 +1264,10 @@ same `ai/smollm2:360M-Q4_K_M` file, 256 tokens per request, five
 requests each: Docker's Model Runner (llama.cpp on Metal, on the host)
 generated 210-240 tokens per second; `rustainer model run` (llama.cpp on
 8 CPU threads, inside the Linux VM) generated 39-70. **Docker's runner
-is 3-6x faster here**, and the reason is the GPU, which a Linux
-container on a Mac cannot reach under any engine. Its first answer after
+was 3-6x faster than that**, and the reason is the GPU, which a Linux
+container on a Mac cannot reach under any engine. (That is no longer
+how `model run` works on a Mac; the figures for how it works now are
+further down, and are about 85% of Docker's.) Its first answer after
 an unload took 1.6 s, against roughly 15 s for a first `model run` here,
 which includes pulling the server image.
 
@@ -1335,10 +1337,40 @@ device. Nothing that runs in that VM, this engine included, has a GPU
 to use. Docker's own runner gets there by not being in the VM: it is a
 macOS process.
 
+**So on a Mac this project now does what Docker does, and is within
+reach of it.** Off Linux the binary is the `model` commands and nothing
+else, and `model run` starts llama.cpp's server as a process on the
+host - on the Mac's GPU - with the same model store, the same
+OpenAI-compatible API and the same port. Same Mac, same model, same
+prompt, Docker's own build of the server binary, 400 tokens, ten runs
+at a time, twice:
+
+| on the Mac | tokens/s, median | range |
+|---|---:|---:|
+| rustainer, in the Linux VM, on CPU | 39-70 | |
+| rustainer, on the host | 203-208 | 192-241 |
+| Docker Model Runner | 241-243 | 187-247 |
+
+About 85% of Docker's, where it was a fifth to a third. Getting there
+was mostly not about the server. Started from a shell, the identical
+binary with identical flags did about 160 tokens a second; started by
+`launchd`, 79; started by Docker's desktop app, 240. macOS schedules a
+process, and queues its GPU work, by its quality-of-service class and
+its role, and a command-line child has an ordinary class and no role.
+The server is now started with the interactive class and a foreground
+role, which is worth 160 to 206. The rest of the gap is whatever else
+a desktop app's child gets that a terminal's does not; it was not
+found.
+
+What this is not: a container. Nothing about it is isolated - it is
+the user's own process - which is equally true of Docker's runner.
+And the server is not shipped: it is looked for on `PATH`
+(`brew install llama.cpp`) or named with `--server`.
+
 That changes what the Model Runner comparison above says. On the Mac,
-Docker's runner is 3-6x faster because it has the Mac's GPU and a
-Linux container there has none; that is still true and will stay
-true. On a machine whose GPU a container *can* reach, this engine's
+Docker's runner was 3-6x faster because it has the Mac's GPU and a
+Linux container there has none; a container there still has none, and
+the answer was to stop using one. On a machine whose GPU a container *can* reach, this engine's
 model server runs on it, at twice the tokens per second Docker's
 runner reached on the Mac's.
 

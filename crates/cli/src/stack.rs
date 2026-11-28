@@ -476,7 +476,7 @@ impl Stack {
                 // Parsed here rather than at start time: a stack file with
                 // a typo in it should be refused before half of it is
                 // running.
-                crate::supervise_restart_check(r)
+                crate::linux::supervise_restart_check(r)
                     .with_context(|| format!("service {name:?}: `restart`"))?;
             }
             svc.depends_on
