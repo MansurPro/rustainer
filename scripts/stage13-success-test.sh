@@ -203,11 +203,15 @@ if pull_or_report "the prometheus image" quay.io/prometheus/prometheus:v3.1.0; t
     # prometheus to parse "/bin/busybox id" tests nothing about users.
     if [ "$IN_USERNS" = yes ]; then
         # A single-ID user namespace maps exactly one id, so 65534 is not
-        # reachable however correctly we resolved it. The refusal naming
-        # 65534 is the stronger assertion anyway: it can only say that
-        # number if it looked `nobody` up in the image's own /etc/passwd.
-        contains "USER nobody is RESOLVED, then refused for want of a mapping" \
-            "$(R --entrypoint /bin/busybox "$PROM" id)" "uid 65534"
+        # reachable however correctly we resolved it. The image still
+        # runs - as the one id there is - and the message naming 65534
+        # is the assertion about resolution: it can only say that number
+        # if it looked `nobody` up in the image's own /etc/passwd.
+        OUT=$(R --entrypoint /bin/busybox "$PROM" id)
+        contains "USER nobody is RESOLVED against the image" "$OUT" "uid 65534"
+        contains "and, with one id to be, the container runs as that one" "$OUT" "uid=0"
+        contains "while asking for it on the command line is refused" \
+            "$(R --user nobody --entrypoint /bin/busybox "$PROM" id)" "not mapped"
     else
         contains "an image that sets USER nobody runs as nobody" \
             "$(R --entrypoint /bin/busybox "$PROM" id)" "uid=65534"
