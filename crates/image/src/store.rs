@@ -589,6 +589,19 @@ impl Store {
     }
 
     /// The stored manifest for a local image, if there is one.
+    /// The labels of a local image's config. Empty for an image that
+    /// is not here or has none.
+    pub fn labels(&self, reference: &str) -> std::collections::BTreeMap<String, String> {
+        let read = || -> Option<std::collections::BTreeMap<String, String>> {
+            let r = Reference::parse(reference).ok()?;
+            let digest = std::fs::read_to_string(self.tag_path(&r.store_key())).ok()?;
+            let bytes = std::fs::read(self.image_dir(digest.trim()).join("config.json")).ok()?;
+            let config: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            serde_json::from_value(config["config"]["Labels"].clone()).ok()
+        };
+        read().unwrap_or_default()
+    }
+
     pub fn manifest_for(&self, reference: &str) -> Option<registry::Manifest> {
         let r = Reference::parse(reference).ok()?;
         let digest = std::fs::read_to_string(self.tag_path(&r.store_key())).ok()?;

@@ -1138,6 +1138,18 @@ struct BuildArgs {
     #[arg(long = "secret", value_name = "id=ID,src=FILE")]
     secrets: Vec<String>,
 
+    /// After the build, push what its steps produced to a registry, so
+    /// that a build somewhere else can start from it: a reference such
+    /// as `registry.example.com/team/app:cache`, or Docker's spelling
+    /// `type=registry,ref=...`. Credentials as for `push`.
+    #[arg(long, value_name = "REF")]
+    cache_to: Option<String>,
+
+    /// Before the build, fetch a cache another build pushed with
+    /// `--cache-to`, and reuse every step of it that still applies.
+    #[arg(long, value_name = "REF")]
+    cache_from: Option<String>,
+
     /// Let `RUN --mount=type=ssh` steps use this user's SSH agent, to
     /// clone a private repository without a key in the image. Only
     /// `default` is known: the agent at `$SSH_AUTH_SOCK`.
@@ -3696,6 +3708,8 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
                 secrets: Vec::new(),
                 check: false,
                 ssh: None,
+                cache_to: None,
+                cache_from: None,
                 warm: None,
                 context,
             },
@@ -5260,6 +5274,49 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
     let mut chain = String::new();
     let mut reused = 0usize;
 
+    // A cache somewhere else. Each record here says "the step with this
+    // key produced the layer with this identity"; a remote cache is the
+    // same records with the layers beside them, carried as an ordinary
+    // image - its layers are the steps' layers, in no particular order,
+    // and one label holds the map. Fetching it is a pull, which checks
+    // every layer against its identity as any pull does, after which
+    // the records are written and the build below finds them.
+    const CACHE_LABEL: &str = "dev.rustainer.build-cache";
+    let cache_ref = |v: &Option<String>| -> Option<String> {
+        let v = v.as_deref()?;
+        Some(match v.split(',').find_map(|kv| kv.strip_prefix("ref=")) {
+            Some(r) => r.to_owned(),
+            None => v.to_owned(),
+        })
+    };
+    if let Some(from) =
+        cache_ref(&args.cache_from).filter(|_| !args.no_cache && args.warm.is_none())
+    {
+        match store.pull(&from, true) {
+            Ok(_) => {
+                let map: BTreeMap<String, String> = store
+                    .labels(&from)
+                    .get(CACHE_LABEL)
+                    .and_then(|m| serde_json::from_str(m).ok())
+                    .unwrap_or_default();
+                let _ = std::fs::create_dir_all(&cache_dir);
+                let mut known = 0usize;
+                for (key, diff_id) in &map {
+                    // A key is a file name here; nothing else is one.
+                    let plain = key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit());
+                    if plain && store.layer_path(diff_id).is_dir() {
+                        let _ = std::fs::write(cache_dir.join(key), diff_id);
+                        known += 1;
+                    }
+                }
+                println!("cache: {known} step(s) known from {from}");
+            }
+            Err(e) => eprintln!("rustainer: no build cache at {from} ({e}); building without it"),
+        }
+    }
+    // What this build's steps produced, for `--cache-to`.
+    let mut cache_entries: Vec<(String, String, PathBuf)> = Vec::new();
+
     // Which stages the last one needs, directly or through another: a
     // stage nothing reads from is not built. A reference that is only
     // known once variables are expanded keeps every stage, since any
@@ -5705,6 +5762,15 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 {
                     println!("        cached");
                     reused += 1;
+                    cache_entries.push((
+                        record
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        d.clone(),
+                        store.layer_path(&d),
+                    ));
                     chain = hash(&[&chain, "copy", &d]);
                     built.layers.push(store.layer_path(&d));
                     built.diff_ids.push(d.clone());
@@ -5793,6 +5859,15 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 if let Some(record) = &from_record {
                     let _ = std::fs::create_dir_all(&cache_dir);
                     let _ = std::fs::write(record, &diff_id);
+                    cache_entries.push((
+                        record
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        diff_id.clone(),
+                        layer_dir.clone(),
+                    ));
                 }
                 built.layers.push(layer_dir.clone());
                 built.diff_ids.push(diff_id.clone());
@@ -5888,6 +5963,15 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 if let Some((diff_id, dir, tar)) = hit {
                     println!("        cached");
                     reused += 1;
+                    cache_entries.push((
+                        record
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        diff_id.clone(),
+                        dir.clone(),
+                    ));
                     built.layers.push(dir.clone());
                     built.diff_ids.push(diff_id.clone());
                     sealed.push((diff_id, dir, tar));
@@ -6017,6 +6101,15 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 let layer_dir = store.commit_layer(&diff_id, &layer_dir)?;
                 let _ = std::fs::create_dir_all(&cache_dir);
                 let _ = std::fs::write(&record, &diff_id);
+                cache_entries.push((
+                    record
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    diff_id.clone(),
+                    layer_dir.clone(),
+                ));
                 built.layers.push(layer_dir.clone());
                 built.diff_ids.push(diff_id.clone());
                 sealed.push((diff_id, layer_dir, tar));
@@ -6089,6 +6182,48 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
         .adopt(&base_descriptors, &sealed, &config_bytes, &args.tag)
         .context("storing the built image")?;
     cleanup_staging();
+
+    if let Some(to) = cache_ref(&args.cache_to) {
+        // One copy of each layer, however many steps arrived at it.
+        let mut layers: Vec<(String, PathBuf, Vec<u8>)> = Vec::new();
+        for (_, diff_id, dir) in &cache_entries {
+            if !layers.iter().any(|(d, ..)| d == diff_id) {
+                let tar = match store.known_blob(diff_id) {
+                    Some(_) => Vec::new(),
+                    None => build::seal_layer(dir)?.1,
+                };
+                layers.push((diff_id.clone(), dir.clone(), tar));
+            }
+        }
+        let map: BTreeMap<&str, &str> = cache_entries
+            .iter()
+            .map(|(key, diff_id, _)| (key.as_str(), diff_id.as_str()))
+            .collect();
+        let cache_config = serde_json::json!({
+            "architecture": config["architecture"],
+            "os": "linux",
+            "config": { "Labels": { CACHE_LABEL: serde_json::to_string(&map)? } },
+            "rootfs": {
+                "type": "layers",
+                "diff_ids": layers.iter().map(|(d, ..)| d.as_str()).collect::<Vec<_>>(),
+            },
+        });
+        store
+            .adopt(
+                &[],
+                &layers,
+                &serde_json::to_vec_pretty(&cache_config)?,
+                &to,
+            )
+            .context("assembling the build cache")?;
+        let creds = std::env::var("RUSTAINER_REGISTRY_AUTH")
+            .ok()
+            .filter(|s| !s.is_empty());
+        store
+            .push(&to, &to, creds, |_| {})
+            .with_context(|| format!("pushing the build cache to {to}"))?;
+        println!("cache: {} step(s) written to {to}", map.len());
+    }
 
     println!("{digest}");
     println!("tagged {}", args.tag);

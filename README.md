@@ -873,6 +873,8 @@ rustainer build -t myapp:1 --network none .      # hermetic, and rootless
 rustainer build -t myapp:test --target test .    # stop at a stage
 rustainer build -t myapp:1 --secret id=npm,src=$HOME/.npmrc .   # for RUN --mount=type=secret
 rustainer build --check .                        # read the Dockerfile, build nothing
+rustainer build -t myapp:1 --cache-to registry.example.com/team/myapp:cache .     # push what the steps made
+rustainer build -t myapp:1 --cache-from registry.example.com/team/myapp:cache .   # start from it elsewhere
 ```
 
 **A build step that changes the filesystem is a container run on the
@@ -966,6 +968,16 @@ from `ARG` and `ENV` only.
 one starts checking it, and `ps` shows `running (healthy)`. `--health-cmd`,
 `--health-interval` and `--health-retries` set or retune it for any
 container; `--no-healthcheck` turns the image's off.
+
+**A cache that travels.** `--cache-to <ref>` pushes, after a build, the
+layers its steps produced and the record of which step produced which;
+`--cache-from <ref>` fetches that before a build, and every step that
+still applies is reused - on a CI runner that has never built the
+project, or a colleague's machine. It is carried as an ordinary image,
+so any registry holds it and a pull verifies every layer against its
+identity; one label holds the map. A cache that is not there is a line
+on stderr and a build without it. Docker's `type=registry,ref=...`
+spelling is accepted.
 
 Only the stages the image is actually built from are built: a `test`
 stage nothing copies from is skipped unless it is the `--target`. A
