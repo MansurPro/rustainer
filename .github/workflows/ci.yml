@@ -52,6 +52,29 @@ jobs:
           done
           echo "no executor in the core dependency graph"
 
+  # Off Linux the binary is the model commands and nothing else. It has
+  # to keep building there, and the engine's Linux-only code has to stay
+  # out of that build's way.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy -p rustainer -p rustainer-image --all-targets -- -D warnings
+      - run: cargo build --release -p rustainer
+      - name: The model commands are there, and say what is missing
+        run: |
+          target/release/rustainer model --help | grep -q "Serve a model"
+          export RUSTAINER_IMAGE_ROOT="$RUNNER_TEMP/models"
+          target/release/rustainer model ls
+          # No llama-server on the runner: the refusal has to name it.
+          if target/release/rustainer model run ai/smollm2:135M-Q4_K_M --server /nonexistent 2>err.txt; then
+            echo "::error::model run succeeded with no server"; exit 1
+          fi
+          grep -q "is not a file" err.txt
+
   stages:
     runs-on: ubuntu-latest
     steps:

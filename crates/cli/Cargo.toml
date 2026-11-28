@@ -14,12 +14,9 @@ path = "src/main.rs"
 # The transient front end. `anyhow` lives here and only here, because at this
 # boundary the only job left is printing (RND.md section 15.8).
 [dependencies]
-rustainer-core = { path = "../core" }
 rustainer-image = { path = "../image" }
-rustainer-api = { path = "../api" }
 clap.workspace = true
 anyhow.workspace = true
-pentacle.workspace = true
 libc.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
@@ -29,3 +26,11 @@ serde_yaml_ng.workspace = true
 tar.workspace = true
 ureq.workspace = true
 flate2.workspace = true
+
+# The engine itself: namespaces, cgroups, the API that drives them, and
+# sealing the binary against the container it starts. None of it exists
+# off Linux, where this builds only the model commands.
+[target.'cfg(target_os = "linux")'.dependencies]
+rustainer-core = { path = "../core" }
+rustainer-api = { path = "../api" }
+pentacle.workspace = true
