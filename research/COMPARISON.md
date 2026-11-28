@@ -459,9 +459,12 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   bind and ssh mounts, and a layer cache are all there, and a stage the
   image is not built from is skipped. Stages build side by side: one that starts
   from an image alongside the stages before it, one that continues another
-  from the moment that one is done. It is still not BuildKit's solver - a
-  stage is only run ahead as far as its first `COPY --from` - and there is
-  no remote cache import or export.
+  from the moment that one is done. A cache can be pushed to a registry after a build and
+  fetched before one (`--cache-to`, `--cache-from`), so a machine that has
+  never built a project starts from one that has. It is still not
+  BuildKit's solver - a stage is only run ahead as far as its first `COPY
+  --from` - and of BuildKit's cache backends only the registry is here: no
+  inline cache in the image itself, no S3 or GitHub Actions backend.
 - **A real in-namespace resolver.** User-defined networks exist (stage 23) and
   containers on one find each other by name, but the mechanism is `/etc/hosts`,
   rewritten as containers come and go. Docker runs a resolver at 127.0.0.11

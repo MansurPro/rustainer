@@ -261,6 +261,50 @@ AGE=$(( $(date +%s) - ${META##* } ))
     || bad "/etc/shadow is dated $AGE seconds ago"
 
 echo
+echo "6d. A build cache that travels through a registry"
+# What makes a second machine's first build as fast as the first
+# machine's second: the steps' layers and the record of which step made
+# which, pushed after a build and fetched before one. The second machine
+# here is a second, empty image store.
+CB="$SCRATCH/cachectx"; mkdir -p "$CB"
+echo "context" > "$CB/file.txt"
+cat > "$CB/Dockerfile" <<EOF
+FROM $REG/mirror/alpine:3.21 AS build
+RUN head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n' > /made-once
+FROM $REG/mirror/alpine:3.21
+COPY file.txt /file.txt
+COPY --from=build /made-once /made-once
+RUN cat /made-once /file.txt | wc -c > /size
+EOF
+OUT=$(timeout 600 "$B" build --network none --cache-to "$REG/team/app:cache" -t cache:1 "$CB" 2>&1); RC=$?
+check "a build that pushes its cache succeeds" "$RC" "0"
+[ "$RC" -eq 0 ] || echo "$OUT" | tail -4
+contains "and says how many steps it wrote" "$OUT" "cache: 3 step(s) written"
+MADE=$(timeout 60 "$B" run --network none cache:1 cat /made-once 2>/dev/null | tail -1)
+
+SECOND="$SCRATCH/second"; mkdir -p "$SECOND/images" "$SECOND/state"; chmod 700 "$SECOND/state"
+S2() { RUSTAINER_IMAGE_ROOT="$SECOND/images" RUSTAINER_ROOT="$SECOND/state" timeout 600 "$B" "$@"; }
+OUT=$(S2 build --network none --cache-from "type=registry,ref=$REG/team/app:cache" -t cache:2 "$CB" 2>&1); RC=$?
+check "a build elsewhere, given the cache, succeeds" "$RC" "0"
+[ "$RC" -eq 0 ] || echo "$OUT" | tail -4
+contains "it learns the steps from the registry" "$OUT" "cache: 3 step(s) known"
+contains "and runs none of them" "$OUT" "3 step(s) reused"
+check "the image is the first machine's, to the byte a step chose at random" \
+    "$(S2 run --network none cache:2 cat /made-once 2>/dev/null | tail -1)" "$MADE"
+echo "changed" > "$CB/file.txt"
+OUT=$(S2 build --network none --cache-from "$REG/team/app:cache" -t cache:3 "$CB" 2>&1)
+# file.txt is copied before the stage copy and the last RUN, so those
+# two are done again; the build stage, which never saw it, is not.
+contains "a changed input still reuses the stage it did not touch" "$OUT" "1 step(s) reused"
+check "and still gives the right answer for what came after" \
+    "$(S2 run --network none cache:3 cat /size 2>/dev/null | tail -1 | tr -d ' ')" "24"
+OUT=$(S2 build --network none --cache-from "$REG/team/nothing:here" -t cache:4 "$CB" 2>&1); RC=$?
+check "a cache that is not there is not an error" "$RC" "0"
+contains "it is said, and the build goes on without it" "$OUT" "building without it"
+S2 ps -a 2>/dev/null | tail -n +2 | awk '{print $1}' | while read -r c; do S2 rm --force "$c" >/dev/null 2>&1; done
+echo "context" > "$CB/file.txt"
+
+echo
 echo "7. The push is in the event log"
 contains "a push is recorded" "$("$B" events --since 900 --limit 400)" "push"
 
