@@ -2048,10 +2048,13 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
                     // container is the unprivileged caller, whatever it
                     // reads as inside - and says so.
                     Some(_) => {
+                        // The number as well as the name: it shows the
+                        // name was looked up in the image, not the host.
                         eprintln!(
-                            "rustainer: the image asks to run as {u}, and this user has one id \
-                             to be. Running as that one. With a sub-id range (/etc/subuid and \
-                             newuidmap) the image's user is a real one."
+                            "rustainer: the image asks to run as {u} (uid {}), and this user \
+                             has one id to be. Running as that one. With a sub-id range \
+                             (/etc/subuid and newuidmap) the image's user is a real one.",
+                            spec.uid
                         );
                         None
                     }
