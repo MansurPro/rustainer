@@ -388,6 +388,22 @@ the data path. The one 1.3× is the first run of three and did not
 repeat - the other two were 950 against 939 - so it is noise, and is
 left in the range rather than trimmed out of it.
 
+Measured again with a tool that is not itself the bottleneck. `dd |
+nc` spends its time copying through a pipe; `iperf3` between two
+containers on each engine's default bridge, same kernel, two runs of
+each:
+
+| container to container | rustainer | Docker 28.5.2 |
+|---|---:|---:|
+| one stream | 65.0–67.9 Gbit/s | 66.1–68.6 Gbit/s |
+| four streams | 226.7–228.8 Gbit/s | 206.3–229.5 Gbit/s |
+
+The same, to within a percent, and at a rate that is the machine
+copying memory rather than a network doing anything. There is no
+engine in that path to improve, and looking for a faster one was the
+wrong question: the difference between these two tools is in
+everything around the packets, not in the packets.
+
 So the summary of "how much better" is two numbers, not one. Starting,
 stopping, inspecting and building are **2.3 to 9.7 times faster** and
 use a fraction of the memory, because there is no daemon in the way.
@@ -1310,6 +1326,14 @@ was run inside the namespace `podman unshare` opens, which is allowed
 to. And it has no bridge for such a user, so the server was on the
 host's network. Docker is installed there and was not usable by this
 user, so there is no Docker figure from that machine beside these.
+
+Whether a container on the Mac could reach the Mac's GPU after all was
+checked rather than assumed. Docker Desktop's VM has fourteen virtio
+devices - network, block, console, entropy, balloon, sockets, shared
+filesystems - and no GPU among them; there is no `/dev/dri` and no DRM
+device. Nothing that runs in that VM, this engine included, has a GPU
+to use. Docker's own runner gets there by not being in the VM: it is a
+macOS process.
 
 That changes what the Model Runner comparison above says. On the Mac,
 Docker's runner is 3-6x faster because it has the Mac's GPU and a
