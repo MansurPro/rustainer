@@ -43,9 +43,19 @@ pub struct Request {
     /// Raw query string, empty when there was none.
     pub query: String,
     pub body: Vec<u8>,
+    /// Header names, lower-cased, with their values.
+    pub headers: Vec<(String, String)>,
 }
 
 impl Request {
+    /// A header's value, by lower-case name.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+
     /// One `name=value` pair from the query string, percent-decoded.
     pub fn param(&self, name: &str) -> Option<String> {
         self.query.split('&').find_map(|kv| {
@@ -129,6 +139,7 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, Error> {
     let target = parts.next().ok_or(Error::Malformed)?.to_owned();
 
     let mut content_length = 0usize;
+    let mut headers = Vec::new();
     loop {
         line.clear();
         if read_line(&mut r, &mut line, &mut head_bytes)? == 0 {
@@ -138,10 +149,11 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, Error> {
         if t.is_empty() {
             break;
         }
-        if let Some((k, v)) = t.split_once(':')
-            && k.eq_ignore_ascii_case("content-length")
-        {
-            content_length = v.trim().parse().unwrap_or(0);
+        if let Some((k, v)) = t.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+            headers.push((k.trim().to_ascii_lowercase(), v.trim().to_owned()));
         }
     }
     let path_only = target.split('?').next().unwrap_or("");
@@ -163,6 +175,7 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, Error> {
         path,
         query,
         body,
+        headers,
     }))
 }
 
@@ -247,6 +260,7 @@ mod tests {
             path: "/api/pull".into(),
             query: "reference=alpine%3A3.21&force=1".into(),
             body: Vec::new(),
+            headers: Vec::new(),
         };
         assert_eq!(r.param("reference").as_deref(), Some("alpine:3.21"));
         assert_eq!(r.param("force").as_deref(), Some("1"));
