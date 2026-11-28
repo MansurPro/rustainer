@@ -1267,7 +1267,7 @@ generated 210-240 tokens per second; `rustainer model run` (llama.cpp on
 was 3-6x faster than that**, and the reason is the GPU, which a Linux
 container on a Mac cannot reach under any engine. (That is no longer
 how `model run` works on a Mac; the figures for how it works now are
-further down, and are about 85% of Docker's.) Its first answer after
+further down, and are level with Docker's.) Its first answer after
 an unload took 1.6 s, against roughly 15 s for a first `model run` here,
 which includes pulling the server image.
 
@@ -1337,30 +1337,42 @@ device. Nothing that runs in that VM, this engine included, has a GPU
 to use. Docker's own runner gets there by not being in the VM: it is a
 macOS process.
 
-**So on a Mac this project now does what Docker does, and is within
-reach of it.** Off Linux the binary is the `model` commands and nothing
-else, and `model run` starts llama.cpp's server as a process on the
-host - on the Mac's GPU - with the same model store, the same
-OpenAI-compatible API and the same port. Same Mac, same model, same
-prompt, Docker's own build of the server binary, 400 tokens, ten runs
-at a time, twice:
+**So on a Mac this project now does what Docker does, and as fast.**
+Off Linux the binary is the `model` commands and nothing else, and
+`model run` starts llama.cpp's server as a process on the host - on
+the Mac's GPU - with the same model store, the same OpenAI-compatible
+API and the same port. Same Mac, same model, same prompt, Docker's own
+build of the server binary, 400 tokens, ten runs at a time, three
+alternating rounds:
 
 | on the Mac | tokens/s, median | range |
 |---|---:|---:|
 | rustainer, in the Linux VM, on CPU | 39-70 | |
-| rustainer, on the host | 203-208 | 192-241 |
-| Docker Model Runner | 241-243 | 187-247 |
+| rustainer, on the host | 250-251 | 249-255 |
+| Docker Model Runner | 241-245 | 131-248 |
 
-About 85% of Docker's, where it was a fifth to a third. Getting there
-was mostly not about the server. Started from a shell, the identical
-binary with identical flags did about 160 tokens a second; started by
-`launchd`, 79; started by Docker's desktop app, 240. macOS schedules a
-process, and queues its GPU work, by its quality-of-service class and
-its role, and a command-line child has an ordinary class and no role.
-The server is now started with the interactive class and a foreground
-role, which is worth 160 to 206. The rest of the gap is whatever else
-a desktop app's child gets that a terminal's does not; it was not
-found.
+Level with Docker, and steadier, where it was a fifth to a third. Almost
+none of that was about the server. With one binary and one set of
+flags, what decided the speed was who started the process:
+
+| the same server, started by | tokens/s, median |
+|---|---:|
+| `launchd`, as a submitted job | 79 |
+| a shell | 160 |
+| a shell, asking for an interactive class and a foreground role | 205 |
+| Docker's desktop app (its own runner) | 241-245 |
+| LaunchServices, as an application | 250-252 |
+
+macOS gives a launched application, and whatever it runs, steadier use
+of the fast cores and of the GPU's queue than it gives the child of a
+terminal, and nothing a process can ask for on its own behalf closes
+the difference: thread counts, polling, priorities up to realtime and
+explicit latency and throughput tiers were all tried and all landed at
+about 205. So `model run` writes a bundle beside the model's record -
+an `Info.plist` declaring an agent with no Dock icon, and a two-line
+script that becomes the server - and has `open` start it. Where there
+is no desktop session to launch through, it falls back to the plain
+child with the class and role, at 205.
 
 What this is not: a container. Nothing about it is isolated - it is
 the user's own process - which is equally true of Docker's runner.

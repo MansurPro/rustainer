@@ -152,6 +152,145 @@ fn find_server(named: Option<PathBuf>) -> Result<PathBuf> {
         )
 }
 
+/// Start the server the way a desktop application is started, and
+/// return its pid; `None` if that is not possible here.
+///
+/// On a Mac, how fast a process runs is partly a matter of who started
+/// it. The system gives a launched application - and whatever it runs -
+/// steadier use of the fast cores and of the GPU's queue than it gives
+/// the child of a terminal. Measured with one server binary, one model
+/// and one prompt: 160 tokens a second as a plain child, 205 as a child
+/// that asks for an interactive class and a foreground role, 250 when
+/// LaunchServices starts it - which is how Docker's own runner comes to
+/// do 240. Nothing a process can ask for itself closes that gap; being
+/// launched as an application does.
+///
+/// So a bundle is written beside the model's record: an `Info.plist`
+/// that says "an agent, with no Dock icon or menu bar", and a two-line
+/// script that notes its pid and becomes the server. `open` starts it.
+/// Not available without a desktop session - over ssh, in CI - which is
+/// what the `None` is for.
+#[cfg(target_vendor = "apple")]
+fn launch_as_app(
+    rec: &Path,
+    server: &Path,
+    args: &[std::ffi::OsString],
+    log: &Path,
+) -> Option<i32> {
+    use std::os::unix::fs::PermissionsExt;
+    // Single quotes, with any in the path closed, escaped and reopened.
+    let quoted = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+    let app = rec.with_extension("app");
+    let pidfile = rec.with_extension("pid");
+    let _ = std::fs::remove_file(&pidfile);
+    std::fs::create_dir_all(app.join("Contents/MacOS")).ok()?;
+    let name = rec.file_name()?.to_string_lossy().into_owned();
+    std::fs::write(
+        app.join("Contents/Info.plist"),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>run</string>
+<key>CFBundleIdentifier</key><string>dev.rustainer.model.{name}</string>
+<key>CFBundleName</key><string>rustainer model server</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+</dict></plist>
+"#
+        ),
+    )
+    .ok()?;
+    let script = app.join("Contents/MacOS/run");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > {}\nexec {} \"$@\"\n",
+            quoted(&pidfile),
+            quoted(server)
+        ),
+    )
+    .ok()?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).ok()?;
+    // -n: a new instance even if one model is already being served.
+    // -g: do not bring anything to the front.
+    let started = std::process::Command::new("/usr/bin/open")
+        .args(["-n", "-g"])
+        .arg(&app)
+        .arg("--stdout")
+        .arg(log)
+        .arg("--stderr")
+        .arg(log)
+        .arg("--args")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if !started {
+        return None;
+    }
+    // The script writes its pid as its first act; give it a moment to.
+    for _ in 0..40 {
+        if let Some(pid) = std::fs::read_to_string(&pidfile)
+            .ok()
+            .and_then(|t| t.trim().parse::<i32>().ok())
+        {
+            return Some(pid);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    None
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn launch_as_app(_: &Path, _: &Path, _: &[std::ffi::OsString], _: &Path) -> Option<i32> {
+    None
+}
+
+/// Start the server as an ordinary child of this command.
+fn launch_as_child(server: &Path, args: &[std::ffi::OsString], log_path: &Path) -> Result<i32> {
+    let log = std::fs::File::create(log_path)?;
+    let mut command = std::process::Command::new(server);
+    command.args(args);
+    // A group of its own, so the terminal's Ctrl-C and the end of this
+    // command are not the end of the server.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    // The next best thing to being launched as an application: ask for
+    // the interactive class and a foreground role. Set in the child
+    // between fork and exec; they survive the exec and are inherited by
+    // every thread the server starts.
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: the closure runs in the forked child and makes two calls
+    // that only change attributes of that process.
+    unsafe {
+        unsafe extern "C" {
+            fn task_policy_set(task: u32, flavor: u32, info: *const i32, count: u32) -> i32;
+        }
+        const TASK_CATEGORY_POLICY: u32 = 1;
+        const TASK_FOREGROUND_APPLICATION: i32 = 1;
+        std::os::unix::process::CommandExt::pre_exec(&mut command, || {
+            libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+            #[allow(deprecated)]
+            task_policy_set(
+                libc::mach_task_self(),
+                TASK_CATEGORY_POLICY,
+                &TASK_FOREGROUND_APPLICATION,
+                1,
+            );
+            Ok(())
+        });
+    }
+    let child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()
+        .with_context(|| format!("starting {}", server.display()))?;
+    Ok(child.id() as i32)
+}
+
 fn run(cli: Cli) -> Result<()> {
     let Command::Model(cmd) = cli.command;
     let root = root();
@@ -204,61 +343,21 @@ fn run(cli: Cli) -> Result<()> {
             let rec = record(&root, &r);
             std::fs::create_dir_all(rec.parent().expect("has a parent"))?;
             let log_path = rec.with_extension("log");
-            let log = std::fs::File::create(&log_path)?;
-            let mut command = std::process::Command::new(&server);
-            command
-                .arg("-m")
-                .arg(&path)
-                .args(["--host", "127.0.0.1", "--port", &port.to_string()]);
+            let mut args: Vec<std::ffi::OsString> = vec!["-m".into(), path.clone().into()];
+            args.extend(["--host", "127.0.0.1", "--port"].map(Into::into));
+            args.push(port.to_string().into());
             // Every layer on the GPU unless told otherwise: more than
             // any model has, which the server reads as "all of them".
-            command.args(["--n-gpu-layers", if cpu { "0" } else { "999" }]);
-            command.args(&server_args);
-            // A group of its own, so the terminal's Ctrl-C and the end
-            // of this command are not the end of the server.
-            std::os::unix::process::CommandExt::process_group(&mut command, 0);
-            // macOS decides which cores a process may have, how readily,
-            // and how its GPU work is queued, by two things a process
-            // started from a shell does not have: an interactive
-            // quality-of-service class and a foreground role. Measured
-            // on a small model, the same server binary does about 160
-            // tokens a second without them, 206 with both, and 240
-            // when a desktop app launches it. This is a server somebody
-            // is waiting on, so it asks for both. They are set in the
-            // child between fork and exec, survive the exec, and are
-            // inherited by every thread the server starts.
-            #[cfg(target_vendor = "apple")]
-            // SAFETY: the closure runs in the forked child and makes
-            // two calls that only change attributes of that process.
-            unsafe {
-                unsafe extern "C" {
-                    fn task_policy_set(task: u32, flavor: u32, info: *const i32, count: u32)
-                    -> i32;
-                }
-                const TASK_CATEGORY_POLICY: u32 = 1;
-                const TASK_FOREGROUND_APPLICATION: i32 = 1;
-                std::os::unix::process::CommandExt::pre_exec(&mut command, || {
-                    libc::pthread_set_qos_class_self_np(
-                        libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
-                        0,
-                    );
-                    #[allow(deprecated)]
-                    task_policy_set(
-                        libc::mach_task_self(),
-                        TASK_CATEGORY_POLICY,
-                        &TASK_FOREGROUND_APPLICATION,
-                        1,
-                    );
-                    Ok(())
-                });
-            }
-            let mut child = command
-                .stdin(std::process::Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .spawn()
-                .with_context(|| format!("starting {}", server.display()))?;
-            std::fs::write(&rec, format!("{} {port}", child.id()))?;
+            args.extend(["--n-gpu-layers", if cpu { "0" } else { "999" }].map(Into::into));
+            args.extend(server_args.iter().map(Into::into));
+
+            // As an application if the system will have it, as a plain
+            // child if not. See `launch_as_app` for why it matters.
+            let pid = match launch_as_app(&rec, &server, &args, &log_path) {
+                Some(pid) => pid,
+                None => launch_as_child(&server, &args, &log_path)?,
+            };
+            std::fs::write(&rec, format!("{pid} {port}"))?;
             let base = format!("http://127.0.0.1:{port}");
             // Loading is reading the whole file; allow a large one time.
             for _ in 0..600 {
@@ -266,10 +365,11 @@ fn run(cli: Cli) -> Result<()> {
                     println!("serving {m} at {base}/v1");
                     return Ok(());
                 }
-                if let Ok(Some(status)) = child.try_wait() {
+                // SAFETY: signal 0 only asks whether the process exists.
+                if unsafe { libc::kill(pid, 0) } != 0 {
                     let _ = std::fs::remove_file(&rec);
                     bail!(
-                        "the model server exited while loading ({status}). {} has why.",
+                        "the model server exited while loading. {} has why.",
                         log_path.display()
                     );
                 }
