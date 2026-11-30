@@ -201,9 +201,25 @@ check "a session outlasts the limit on how long a request may take" \
 D rm -f web2 >/dev/null 2>&1
 
 echo
-echo "8. What is not there says so"
+echo "8. Events, as they happen and from the record"
+SINCE=$(date +%s)
+timeout -s KILL 30 "$DOCKER" events --format '{{.Type}} {{.Action}} {{.Actor.ID}}' > "$SCRATCH/events.txt" 2>&1 &
+EV_PID=$!
+sleep 1
+D run --name evt --network none "$IMG" true >/dev/null 2>&1
+D rm evt >/dev/null 2>&1
+sleep 1
+kill "$EV_PID" 2>/dev/null; wait "$EV_PID" 2>/dev/null
+contains "docker events shows a container being created, live" "$(cat "$SCRATCH/events.txt")" "container create evt"
+contains "and ending" "$(cat "$SCRATCH/events.txt")" "container die evt"
+contains "and being removed, in Docker's word for it" "$(cat "$SCRATCH/events.txt")" "container destroy evt"
+contains "docker events --since --until replays the record and returns" \
+    "$(D events --since "$SINCE" --until "$(($(date +%s) + 1))" --format '{{.Action}} {{.Actor.ID}}' 2>&1)" "destroy evt"
+
+echo
+echo "9. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
-    "$(D events --until 1 2>&1)" "not implemented by rustainer"
+    "$(D swarm init 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \
     "$(D logs nosuch 2>&1)" "No such container"
 contains "a name that is really a flag is refused, not passed on" \

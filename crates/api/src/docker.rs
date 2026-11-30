@@ -13,12 +13,13 @@
 //! `version`, `info`, `ps`, `create`/`start`/`run`, `logs`, `attach`, `wait`, `stop`, `kill`, `restart`, `rm`, `inspect`,
 //! `exec`, `run -it` and `exec -it`, `images`, `pull`, `rmi`, `image inspect`,
 //! `network ls|create|inspect|rm`, `volume ls|create|inspect|rm`,
-//! `build` (the classic builder's protocol, which this server asks for).
+//! `build` (the classic builder's protocol, which this server asks for),
+//! `events`.
 //!
 //! # What is not, and is answered as such
 //!
 //! Anything else gets Docker's own error shape and a 501, naming the
-//! request: BuildKit sessions, events, swarm. A client told plainly that a
+//! request: BuildKit sessions, swarm. A client told plainly that a
 //! call is not implemented fails where the problem is.
 //!
 //! # One difference of kind
@@ -230,6 +231,28 @@ fn hijack(stream: &mut TcpStream, req: &http::Request, tty: bool) -> std::io::Re
     stream.flush()
 }
 
+/// One line of this engine's event log, as Docker would have said it.
+fn docker_event(e: &Value) -> Value {
+    let kind = e["kind"].as_str().unwrap_or("");
+    let (ty, action) = match kind {
+        "remove" => ("container", "destroy"),
+        "pull" | "push" => ("image", kind),
+        "build" | "build-failed" => ("builder", kind),
+        "network-create" => ("network", "create"),
+        "network-remove" => ("network", "destroy"),
+        k if k.starts_with("model-") => ("model", &k[6..]),
+        k => ("container", k),
+    };
+    let id = e["id"].as_str().unwrap_or("");
+    let when = e["at"].as_u64().unwrap_or(0);
+    json!({
+        "Type": ty, "Action": action, "scope": "local",
+        "Actor": { "ID": id, "Attributes": { "name": id } },
+        "status": action, "id": id,
+        "time": when, "timeNano": when * 1_000_000_000,
+    })
+}
+
 fn truthy(v: Option<String>) -> bool {
     matches!(v.as_deref(), Some("1" | "true" | "True"))
 }
@@ -289,6 +312,7 @@ impl Server {
             "info",
             "containers",
             "build",
+            "events",
             "images",
             "exec",
             "networks",
@@ -304,6 +328,7 @@ impl Server {
         Some(match (req.method.as_str(), parts.as_slice()) {
             ("GET" | "HEAD", ["_ping"]) => send(stream, 200, "text/plain", b"OK"),
             ("POST", ["build"]) => self.docker_build(stream, req),
+            ("GET", ["events"]) => self.docker_events(stream, req),
             ("GET", ["version"]) => ok(stream, 200, &self.docker_version()),
             ("GET", ["info"]) => ok(stream, 200, &self.docker_info()),
             ("GET", ["containers", "json"]) => {
@@ -1183,6 +1208,75 @@ impl Server {
         stream.shutdown(std::net::Shutdown::Both)
     }
 
+    /// `docker events`: this engine's own event log, followed, each line
+    /// put into Docker's words. From now on unless `since` says
+    /// otherwise; until the client leaves or `until` passes.
+    // ponytail: `--filter` is not applied here; every event is sent.
+    // Filter on the wire when a tool depends on the server doing it.
+    fn docker_events(&self, stream: &mut TcpStream, req: &http::Request) -> std::io::Result<()> {
+        let secs = |k| {
+            req.param(k)
+                .and_then(|v| v.split('.').next().and_then(|s| s.parse::<u64>().ok()))
+        };
+        let (since, until) = (secs("since"), secs("until"));
+        let path = rustainer_core::events::path(&self.paths);
+        let mut at = match since {
+            Some(_) => 0,
+            None => std::fs::metadata(&path).map_or(0, |m| m.len()),
+        };
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\n\
+                 Content-Type: application/json\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )?;
+        stream.flush()?;
+        // The pause between looks is a read with a deadline: nothing is
+        // expected, so anything but a timeout is the client leaving.
+        stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+        loop {
+            let len = std::fs::metadata(&path).map_or(0, |m| m.len());
+            if len < at {
+                // The log was rotated by truncation.
+                at = 0;
+            }
+            if len > at
+                && let Ok(mut f) = File::open(&path)
+            {
+                f.seek(SeekFrom::Start(at))?;
+                let mut text = String::new();
+                f.take(len - at).read_to_string(&mut text)?;
+                // Only whole lines: a writer may be halfway through one.
+                let whole = text.rfind('\n').map_or(0, |i| i + 1);
+                at += whole as u64;
+                for line in text[..whole].lines() {
+                    let Ok(e) = serde_json::from_str::<Value>(line) else {
+                        continue;
+                    };
+                    let when = e["at"].as_u64().unwrap_or(0);
+                    if since.is_some_and(|s| when < s) || until.is_some_and(|u| when > u) {
+                        continue;
+                    }
+                    stream.write_all(format!("{}\n", docker_event(&e)).as_bytes())?;
+                }
+                stream.flush()?;
+            }
+            let now = rustainer_core::state::now();
+            if until.is_some_and(|u| now > u) {
+                return Ok(());
+            }
+            match stream.read(&mut [0u8; 1]) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                _ => return Ok(()),
+            }
+        }
+    }
+
     /// `docker build`, as the classic builder sends it: the context as a
     /// tar in the body, everything else in the query. Unpacked, built by
     /// this engine's own `build`, and its output sent back a line at a
@@ -1495,6 +1589,22 @@ mod tests {
         ] {
             assert!(!is_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn an_event_is_said_in_dockers_words() {
+        let e = docker_event(&json!({ "at": 7, "kind": "remove", "id": "web", "detail": {} }));
+        assert_eq!(
+            (e["Type"].as_str(), e["Action"].as_str()),
+            (Some("container"), Some("destroy"))
+        );
+        assert_eq!(e["Actor"]["Attributes"]["name"], "web");
+        assert_eq!(e["timeNano"], 7_000_000_000u64);
+        let e = docker_event(&json!({ "at": 7, "kind": "network-create", "id": "n" }));
+        assert_eq!(
+            (e["Type"].as_str(), e["Action"].as_str()),
+            (Some("network"), Some("create"))
+        );
     }
 
     #[test]
