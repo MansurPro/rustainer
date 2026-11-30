@@ -152,7 +152,27 @@ D volume rm apivol >/dev/null 2>&1
 check "docker volume rm removes it" "$(D volume ls --format '{{.Name}}' 2>&1 | grep -c apivol)" "0"
 
 echo
-echo "6. What is not there says so"
+echo "6. Interactive: stdin, and a terminal"
+D run -d --name web --network none "$IMG" sleep 300 >/dev/null 2>&1
+check "docker exec -i carries standard input" "$(echo "through stdin" | D exec -i web cat 2>&1)" "through stdin"
+check "without -t there is no terminal" "$(D exec web sh -c 'test -t 1 || echo plain' 2>&1)" "plain"
+check "docker exec -w is honoured" "$(D exec -w /tmp web pwd 2>&1)" "/tmp"
+check "docker run -i carries standard input" \
+    "$(echo "piped in" | D run --rm -i --network none "$IMG" cat 2>/dev/null)" "piped in"
+if command -v script >/dev/null 2>&1; then
+    # `script` lends the docker CLI a terminal, which `-t` insists on.
+    T() { timeout -s KILL 60 script -qec "$DOCKER $*" /dev/null 2>&1 | tr -d '\r\000'; }
+    contains "docker exec -it gives the command a terminal" "$(T exec -it web sh -c "'test -t 0 && test -t 1 && echo on-a-tty'")" "on-a-tty"
+    contains "docker run -it runs on a terminal and ends when the command does" \
+        "$(T run --rm -it --network none "$IMG" sh -c "'test -t 0 && test -t 1 && echo on-a-tty'")" "on-a-tty"
+else
+    skip "terminal assertions: no script(1) to lend the CLI a terminal"
+fi
+D rm -f web >/dev/null 2>&1
+check "and every one of those is gone afterwards" "$(D ps -a -q 2>&1 | wc -l | tr -d ' ')" "0"
+
+echo
+echo "7. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D events --until 1 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \
