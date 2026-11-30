@@ -1,41 +1,104 @@
 # rustainer
 
-A Docker-like container engine written in Rust from first principles — owning the
-runtime core (namespaces, cgroups, overlayfs, networking), not shelling out to
-runc/crun/containerd.
+**A Docker alternative written from scratch in Rust.** One static 5 MiB binary,
+no daemon, no runc, no containerd - its own namespaces, cgroups, overlayfs,
+networking, image builder and registry client. It pulls and runs the images
+you already have, builds your Dockerfiles, runs your Compose files, and the
+real `docker` CLI can drive it.
 
-**Status: R&D complete, implementation starting.** The research phase is finished and
-its deliverable is [`RND.md`](RND.md).
+[![CI](https://github.com/MansurPro/rustainer/actions/workflows/ci.yml/badge.svg)](https://github.com/MansurPro/rustainer/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-## Research
+```sh
+rustainer run --rm alpine echo hello            # 13 ms, start to exit
+rustainer build -t myapp:1 .                    # multi-stage, cached, parallel
+rustainer stack up                              # your compose.yaml
+DOCKER_HOST=tcp://127.0.0.1:8750 docker ps      # or keep typing `docker`
+```
 
-[`RND.md`](RND.md) is the entry point: a priority index (P0/P1/P2 by architectural
-importance) over 22 sections, routing into [`research/`](research/README.md).
+## Measured against Docker
 
-The brief was run **twice, independently**, and both runs are kept:
+Same machine, same kernel, Docker 28.5.2, 40 samples a row. Method and every
+caveat: [`research/COMPARISON.md`](research/COMPARISON.md); reproduce with
+`bash scripts/bench.sh 40`.
 
-| | Where | Shape |
-|---|---|---|
-| **Pass 1** | [`RND.md`](RND.md) + [`research/`](research/README.md) | A 54 KB index routing into satellite files — a 42-step creation trace, a 16-rung ladder, a 28-item risk register |
-| **Pass 2** | [`research/pass-2/`](research/pass-2/README.md) | A single self-contained 828 KB `RND.md` — 22 sections with a 51-step trace and an 11-stage ladder inside it |
+| | rustainer | Docker | |
+|---|---:|---:|---:|
+| run a container to exit | **13 ms** | 78 ms | 6× faster |
+| exec in a running container | **9 ms** | 27 ms | 3× faster |
+| start, stop, remove | **40 ms** | 101 ms | 2.5× faster |
+| pull a cold image | **0.45 s** | 1.1 s | 2.4× faster |
+| memory per running container | **2 MiB** | 18 MiB | 9× less |
+| memory with nothing running | **0 MiB** | 120 MiB | no daemon |
+| installed size | **5.1 MiB** | 200 MiB | 39× smaller |
 
-Neither supersedes the other. They agree on the overwhelming majority; where they
-disagree, [`research/pass-2/README.md`](research/pass-2/README.md) lists the four
-substantive points rather than reconciling them silently.
+Most of that is architecture: `docker run` is CLI → dockerd → containerd →
+shim → runc. `rustainer run` is CLI → supervisor → `clone3`.
 
-| Domain | Topic | State |
-|---|---|---|
-| D1 | Kernel isolation — namespaces, mount propagation, `pivot_root`, PID 1 | Complete |
-| D2 | Runtime architecture — OCI spec, create/start split, state persistence | Complete |
-| D3 | OCI images, registries, layered filesystems | Complete |
-| D4 | Networking — netns, veth, bridges, port publishing | Complete |
-| D5 | cgroups v2, capabilities, seccomp, rootless privilege model | Complete |
-| V1–V7 | Adversarial verification — fresh agents tasked with falsifying, never the authors | Complete |
+## Install
 
-## Implementation
+Static binaries for Linux x86_64 and arm64 are on the
+[releases page](https://github.com/MansurPro/rustainer/releases/latest):
 
-Linux only, x86_64 first, cgroup v2, root-first with the rootless seam respected from
-the first commit. The ladder is deliberately slow at the start: the process model is
+```sh
+curl -L -o rustainer \
+  "https://github.com/MansurPro/rustainer/releases/latest/download/rustainer-$(uname -m)-linux"
+chmod +x rustainer
+
+sudo ./rustainer run --rm alpine echo hello
+./rustainer run --rm --network host alpine echo hello    # no root at all
+```
+
+Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
+
+## What it does
+
+- **Runs real images.** Pulls from Docker Hub, GHCR, ECR, private registries
+  with credentials; multi-arch manifests, whiteouts honoured.
+- **Isolation it owns.** Namespaces, `pivot_root`, cgroup v2 limits, dropped
+  capabilities, a seccomp profile, read-only root, user namespaces.
+- **Rootless.** With sub-id ranges like Docker's rootless mode - or with a
+  single user id and nothing installed, which Docker cannot do.
+- **Builds Dockerfiles.** Multi-stage, layer cache, stages built in parallel,
+  `RUN --mount=type=cache|secret|ssh|bind`, `.dockerignore`, a build cache
+  that travels through a registry.
+- **Networking.** Bridge with NAT, published ports, user-defined networks
+  where containers reach each other by name, host and none modes. 65 Gbit/s, same as Docker.
+- **Compose.** `rustainer stack up` reads `compose.yaml`: services, networks,
+  volumes, healthchecks, `depends_on`, multiple files merged.
+- **The Docker API.** `rustainer serve` answers the Docker Engine API, so
+  `docker run`, `build`, `exec -it`, `logs`, `network`, `volume` and `events`
+  work unchanged against it.
+- **GPUs and models.** `--gpus all` through CDI or the NVIDIA tools; local
+  LLM serving with `rustainer model run`, on the Mac's GPU too.
+- **Everything else you expect.** Volumes, `exec`, `-it` terminals, restart
+  policies, healthchecks, logs, an event log, `push`, a local web UI.
+
+## What it does not do
+
+Swarm, plugins, Windows containers, cgroup v1, checkpoint/restore, and
+BuildKit's `buildx` protocol. It is a young project: Docker has a decade of
+production hardening that this does not. [`research/COMPARISON.md`](research/COMPARISON.md)
+keeps the full list of gaps, including the ones measuring found.
+
+## Tested the hard way
+
+25 stage tests, about 900 assertions, each reading kernel state back from
+**inside** the container rather than trusting what a command printed. Every
+pull request runs all of them on CI, as root and as an unprivileged user.
+
+## Contributing
+
+Issues and pull requests are welcome - see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+Good places to start: anything in "What it does not do", Docker API endpoints
+that still answer 501, and Dockerfiles or Compose files that fail here and
+work in Docker (those are bugs; please report them).
+
+If this is useful or interesting to you, a star helps other people find it.
+
+## How it was built
+
+Linux only (x86_64 and arm64), cgroup v2, root and rootless. The ladder is deliberately slow at the start: the process model is
 built and tested before images, storage or networking exist, because every one of those
 is easier to reason about once the process model is not also in question.
 
@@ -67,17 +130,37 @@ is easier to reason about once the process model is not also in question.
 | 22 | `push` — upload an image to a registry | **Done** |
 | 23 | User-defined networks, and names across them | **Done** |
 | 24 | A terminal in the page, and the rest of the app | **Done** |
+| 25 | The Docker Engine API - the real `docker` CLI drives this engine | **Done** |
 
 The eleven-stage ladder of `research/pass-2/RND.md` §17 is complete.
 Stages 12 onwards are the additive work §19 held back until the mechanisms
 were understood, taken in the order that each one's absence started to
 cost something real.
 
-What is still deliberately absent: `attach` and interactive terminals,
-restart policies, `events`, healthchecks, `commit` and `build`, registry
-push, user-defined networks and embedded DNS, swarm, checkpoint/restore,
-and drop-in OCI runtime compatibility. §19 lists why each is additive
-given what exists.
+## The research behind it
+
+[`RND.md`](RND.md) is the entry point: a priority index (P0/P1/P2 by architectural
+importance) over 22 sections, routing into [`research/`](research/README.md).
+
+The brief was run **twice, independently**, and both runs are kept:
+
+| | Where | Shape |
+|---|---|---|
+| **Pass 1** | [`RND.md`](RND.md) + [`research/`](research/README.md) | A 54 KB index routing into satellite files — a 42-step creation trace, a 16-rung ladder, a 28-item risk register |
+| **Pass 2** | [`research/pass-2/`](research/pass-2/README.md) | A single self-contained 828 KB `RND.md` — 22 sections with a 51-step trace and an 11-stage ladder inside it |
+
+Neither supersedes the other. They agree on the overwhelming majority; where they
+disagree, [`research/pass-2/README.md`](research/pass-2/README.md) lists the four
+substantive points rather than reconciling them silently.
+
+| Domain | Topic | State |
+|---|---|---|
+| D1 | Kernel isolation — namespaces, mount propagation, `pivot_root`, PID 1 | Complete |
+| D2 | Runtime architecture — OCI spec, create/start split, state persistence | Complete |
+| D3 | OCI images, registries, layered filesystems | Complete |
+| D4 | Networking — netns, veth, bridges, port publishing | Complete |
+| D5 | cgroups v2, capabilities, seccomp, rootless privilege model | Complete |
+| V1–V7 | Adversarial verification — fresh agents tasked with falsifying, never the authors | Complete |
 
 ### Building and testing
 

@@ -1,56 +1,45 @@
 # Contributing to rustainer
 
-Thanks for your interest in contributing! rustainer is a Docker-like container
-engine written in Rust from first principles. The project is currently in the
-**R&D phase** — there is no code yet, and research is the primary workstream.
+Thanks for your interest. rustainer is a Docker-compatible container engine
+written from scratch in Rust; the [README](README.md) says what it does and
+what it does not.
 
-## Project status
+## Good first contributions
 
-Read [`research/README.md`](research/README.md) before anything else. It tracks:
+- **Something that works in Docker and fails here.** A Dockerfile, an image,
+  a Compose file, a `docker` CLI command against `rustainer serve`. That is a
+  bug: open an issue with the exact command and output, or fix it.
+- **A Docker API endpoint that answers 501.** They are listed at the top of
+  [`crates/api/src/docker.rs`](crates/api/src/docker.rs).
+- **Anything under "What it does not do"** in the README.
+- **Running the stage tests on your distribution** and reporting what fails.
 
-- Which research domains (D1–D5) are complete or partial
-- The claim-tagging system (`[F]` fact / `[C]` convention / `[R]` recommendation /
-  `[O]` observation) with confidence levels
-- The remaining roadmap: finish Phase 2 → adversarial verification → architecture
-  risk pass → write `RND.md`
+## Building and testing
 
-The R&D effort has a defined stop condition: `RND.md` written. No code is written
-before that.
+```sh
+cargo build --release
+cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test
+sudo RUSTAINER_BIN=$PWD/target/release/rustainer bash scripts/stage2-success-test.sh
+```
 
-## How you can help right now
+Linux with cgroup v2 is required for anything that starts a container. On
+macOS or Windows, run the tests in a privileged Linux container or a VM (the
+README shows how).
 
-- **Research contributions**: fill gaps in D3 (images/registries/storage) and D5
-  (cgroups/security/rootless), or complete the missing tail sections of D2/D4.
-  Follow the existing file structure and tag every claim.
-- **Fact-checking**: verify claims against primary sources (kernel docs, OCI spec,
-  man pages). Outdated or wrong claims are the most valuable finds — open an issue.
-- **Environment probing**: run read-only probes on Linux systems and report results
-  as `[O]` observations (name your host, kernel version, and exact commands).
-- **Writing**: improve clarity, fix broken links, add diagrams.
+Every feature lands with assertions in a `scripts/stage*-success-test.sh`
+that read state back from inside the container. CI runs all stages, as root
+and unprivileged; a pull request merges when all of it is green.
 
 ## Ground rules
 
-- **Cite primary sources** for factual claims (kernel source/docs, OCI spec,
-  man pages). Blog posts are fine for context but must be marked lower confidence.
-- **Never mutate production systems.** Research references live environments;
-  observations are welcome, destructive experiments on shared hosts are not.
-- Keep recommendations honest: state the tradeoff when arguing what the engine
-  *should* do.
+- `cargo fmt` and `cargo clippy -D warnings` clean.
+- No async runtime and no extra threads in the code path that starts a
+  container: `clone3` needs a single-threaded caller. CI enforces it.
+- Say what a change does not do. An honest limit in the docs beats a
+  silent one.
+- Open an issue first for anything large, so we agree on direction.
 
-## Development (once code starts)
+## Security
 
-- Rust stable; `cargo fmt` and `cargo clippy` clean
-- Linux-first: kernel-facing features require a Linux environment (VM recommended)
-- Every feature lands with tests and a short note in the implementation ladder
-
-## Submitting changes
-
-1. Open an issue first for anything non-trivial so we can align on direction.
-2. Fork, create a feature branch, commit with clear messages.
-3. Open a pull request describing what changed and why, linking the issue.
-
-## Reporting bugs
-
-Open a GitHub issue using the bug report template. For security-sensitive
-findings (anything about isolation boundaries, privilege escalation, etc.),
-see [`SECURITY.md`](SECURITY.md).
+For anything about isolation boundaries or privilege escalation, see
+[`SECURITY.md`](SECURITY.md) rather than opening a public issue.
