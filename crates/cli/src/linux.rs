@@ -2442,7 +2442,15 @@ fn cmd_exec(paths: &Paths, args: ExecArgs) -> Result<ExitCode> {
     // terminal being attached to is this process's, and the raw-mode
     // guard below has to outlive the call.
     let _raw = if args.tty {
-        let pty = rustainer_core::pty::open().context("allocating a pseudo-terminal")?;
+        // In the container's own devpts when it can be reached, so the
+        // terminal has a name inside; on the host's otherwise, which
+        // works the same for everything but `tty` and `ps`.
+        let pty = State::load(paths, &args.id)
+            .ok()
+            .and_then(|s| s.init_pid)
+            .and_then(|pid| rustainer_core::pty::open_in(pid).ok())
+            .map_or_else(rustainer_core::pty::open, Ok)
+            .context("allocating a pseudo-terminal")?;
         if let Some((rows, cols)) = rustainer_core::pty::size_of(0) {
             let _ = rustainer_core::pty::set_size(&pty.master, rows, cols);
         }
