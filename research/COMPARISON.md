@@ -484,11 +484,11 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
 - **Most of Docker's API.** `rustainer serve` answers the part of the
   Docker Engine API that the `docker` CLI's everyday commands use - `run`,
   `ps`, `logs`, `exec`, `inspect`, `stop`, `rm`, `pull`, `images`,
-  `network`, `volume` and `build`, with `-i` and `-it` - and
+  `network`, `volume`, `build` and `events`, with `-i` and `-it` - and
   stage 25 drives it with the real CLI. That is enough for a person's
   hands and for scripts built on those commands. It is not enough for a
   tool that expects the whole API: BuildKit sessions (`docker buildx`)
-  and the event stream are answered with
+  are answered with
   a named 501, and nothing has been run against it except the CLI - no
   Testcontainers, no IDE integration, no Compose-through-the-API.
 - **A stable API.** `rustainer serve` speaks its own small JSON, not Docker's
