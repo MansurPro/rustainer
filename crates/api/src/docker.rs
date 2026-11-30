@@ -93,6 +93,14 @@ fn frame(stream: &mut TcpStream, kind: u8, data: &[u8]) -> std::io::Result<()> {
     stream.write_all(data)
 }
 
+/// A name, not a flag and not a path: ids and references from a
+/// request are placed on a command line and joined to directories.
+fn is_name(s: &str) -> bool {
+    s.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_.-/:@".contains(c))
+}
+
 fn truthy(v: Option<String>) -> bool {
     matches!(v.as_deref(), Some("1" | "true" | "True"))
 }
@@ -149,6 +157,10 @@ impl Server {
         let ours = ["_ping", "version", "info", "containers", "images", "exec"];
         if versioned.is_none() && !ours.contains(&first) {
             return None;
+        }
+        // Everything past the first word is a name or a fixed verb.
+        if let Some(bad) = parts.iter().skip(1).find(|p| !is_name(p)) {
+            return Some(fail(stream, 400, &format!("not a valid name: {bad}")));
         }
         Some(match (req.method.as_str(), parts.as_slice()) {
             ("GET" | "HEAD", ["_ping"]) => send(stream, 200, "text/plain", b"OK"),
@@ -380,7 +392,7 @@ impl Server {
         };
         let Some(image) = spec["Image"]
             .as_str()
-            .filter(|s| !s.is_empty())
+            .filter(|s| is_name(s))
             .map(str::to_owned)
         else {
             return fail(stream, 400, "an image is required");
@@ -391,6 +403,9 @@ impl Server {
             return fail(stream, 404, &format!("No such image: {image}"));
         }
         let id = match req.param("name").filter(|n| !n.is_empty()) {
+            Some(n) if !is_name(&n) || n.contains(['/', ':', '@']) => {
+                return fail(stream, 400, &format!("not a valid container name: {n}"));
+            }
             Some(n) => n,
             None => {
                 let mut b = [0u8; 6];
@@ -874,6 +889,9 @@ impl Server {
             Some(t) if !image.contains('@') => format!("{image}:{t}"),
             _ => image,
         };
+        if !is_name(&reference) {
+            return fail(stream, 400, &format!("not a valid reference: {reference}"));
+        }
         let (code, _, err) = self.capture(&["pull", &reference]);
         // One JSON object a line, which is what a client reads as
         // progress - the last of them being the verdict.
@@ -930,6 +948,31 @@ mod tests {
         // goes in front of the command, after the image name.
         assert!(has(&["--entrypoint", "nginx"]));
         assert_eq!(&a[a.len() - 4..], ["nginx:1.27", "-q", "-g", "daemon off;"]);
+    }
+
+    #[test]
+    fn a_name_from_a_request_is_never_a_flag_or_a_way_out() {
+        for ok in [
+            "web",
+            "a1b2c3",
+            "nginx:1.27",
+            "ghcr.io/o/r@sha256:ab",
+            "my_app-1",
+        ] {
+            assert!(is_name(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "--privileged",
+            "-f",
+            "..",
+            ".hidden",
+            "a b",
+            "a;b",
+            "$(x)",
+        ] {
+            assert!(!is_name(bad), "{bad}");
+        }
     }
 
     #[test]

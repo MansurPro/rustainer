@@ -140,6 +140,8 @@ contains "an unsupported call is named, not hung on or half-answered" \
     "$(D network ls 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \
     "$(D logs nosuch 2>&1)" "No such container"
+contains "a name that is really a flag is refused, not passed on" \
+    "$(curl -sS -X POST "http://127.0.0.1:$PORT/v1.43/containers/--privileged/stop" 2>&1)" "not a valid name"
 contains "this server's own page is still where it was" \
     "$(curl -fsS "http://127.0.0.1:$PORT/api/system" 2>&1)" '"kernel"'
 
