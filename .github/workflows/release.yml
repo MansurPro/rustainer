@@ -1,0 +1,32 @@
+name: release
+
+# Publishing a release builds the static binaries and attaches them to it.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: write
+
+jobs:
+  binary:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the static (musl) binary
+        run: |
+          sudo apt-get -qq install -y musl-tools >/dev/null
+          rustup target add ${{ matrix.arch }}-unknown-linux-musl
+          CC_${{ matrix.arch }}_unknown_linux_musl=musl-gcc \
+            cargo build --release --target ${{ matrix.arch }}-unknown-linux-musl
+          cp target/${{ matrix.arch }}-unknown-linux-musl/release/rustainer rustainer-${{ matrix.arch }}-linux
+          sha256sum rustainer-${{ matrix.arch }}-linux > rustainer-${{ matrix.arch }}-linux.sha256
+      - name: Attach it to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name }}" rustainer-${{ matrix.arch }}-linux rustainer-${{ matrix.arch }}-linux.sha256 --clobber
