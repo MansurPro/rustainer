@@ -172,7 +172,36 @@ D rm -f web >/dev/null 2>&1
 check "and every one of those is gone afterwards" "$(D ps -a -q 2>&1 | wc -l | tr -d ' ')" "0"
 
 echo
-echo "7. What is not there says so"
+echo "7. A build, sent by the docker CLI and done by this engine"
+mkdir -p "$SCRATCH/ctx/sub"
+echo "from the context" > "$SCRATCH/ctx/sub/file"
+echo "not for the image" > "$SCRATCH/ctx/secret.txt"
+echo "secret.txt" > "$SCRATCH/ctx/.dockerignore"
+cat > "$SCRATCH/ctx/Dockerfile" <<EOF
+FROM $IMG
+ARG WHO=nobody
+COPY . /ctx
+RUN echo "built for \$WHO" > /who
+CMD ["cat", "/who", "/ctx/sub/file"]
+EOF
+# The server asks for the classic builder; this keeps a CLI that has
+# BuildKit's plugin installed from reaching for it regardless.
+BUILD_OUT=$(DOCKER_BUILDKIT=0 D build --network none --build-arg WHO=stage25 -t apibuilt:1 "$SCRATCH/ctx" 2>&1)
+contains "docker build reports the image it tagged" "$BUILD_OUT" "Successfully tagged apibuilt:1"
+check "the image runs, with its build argument and its context" \
+    "$(D run --rm --network none apibuilt:1 2>/dev/null | tr '\n' ' ')" "built for stage25 from the context "
+check ".dockerignore is honoured" \
+    "$(D run --rm --network none apibuilt:1 sh -c 'test -e /ctx/secret.txt && echo there || echo absent' 2>/dev/null)" "absent"
+echo "FROM $IMG" > "$SCRATCH/ctx/Dockerfile"; echo "RUN exit 9" >> "$SCRATCH/ctx/Dockerfile"
+DOCKER_BUILDKIT=0 D build --network none -t apibroken:1 "$SCRATCH/ctx" >/dev/null 2>&1
+check "a build that fails is a docker build that fails" "$([ $? -ne 0 ] && echo failed)" "failed"
+D run -d --name web2 --network none "$IMG" sleep 300 >/dev/null 2>&1
+check "a session outlasts the limit on how long a request may take" \
+    "$( (sleep 33; echo late) | timeout -s KILL 90 "$DOCKER" exec -i web2 cat 2>&1)" "late"
+D rm -f web2 >/dev/null 2>&1
+
+echo
+echo "8. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D events --until 1 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \

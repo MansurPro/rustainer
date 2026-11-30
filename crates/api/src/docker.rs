@@ -12,12 +12,13 @@
 //!
 //! `version`, `info`, `ps`, `create`/`start`/`run`, `logs`, `attach`, `wait`, `stop`, `kill`, `restart`, `rm`, `inspect`,
 //! `exec`, `run -it` and `exec -it`, `images`, `pull`, `rmi`, `image inspect`,
-//! `network ls|create|inspect|rm`, `volume ls|create|inspect|rm`.
+//! `network ls|create|inspect|rm`, `volume ls|create|inspect|rm`,
+//! `build` (the classic builder's protocol, which this server asks for).
 //!
 //! # What is not, and is answered as such
 //!
 //! Anything else gets Docker's own error shape and a 501, naming the
-//! request: builds through the API, events, swarm. A client told plainly that a
+//! request: BuildKit sessions, events, swarm. A client told plainly that a
 //! call is not implemented fails where the problem is.
 //!
 //! # One difference of kind
@@ -59,6 +60,7 @@ fn send(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::i
     };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nApi-Version: {API_VERSION}\r\nServer: rustainer\r\n\
+         Builder-Version: 1\r\n\
          Content-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
@@ -220,6 +222,10 @@ fn hijack(stream: &mut TcpStream, req: &http::Request, tty: bool) -> std::io::Re
              Connection: close\r\n\r\n"
         )
     };
+    // A session lasts as long as it lasts: the limit on how long a
+    // request may take to arrive is not a limit on how long a person
+    // may sit at a prompt.
+    stream.set_read_timeout(None)?;
     stream.write_all(head.as_bytes())?;
     stream.flush()
 }
@@ -282,6 +288,7 @@ impl Server {
             "version",
             "info",
             "containers",
+            "build",
             "images",
             "exec",
             "networks",
@@ -296,6 +303,7 @@ impl Server {
         }
         Some(match (req.method.as_str(), parts.as_slice()) {
             ("GET" | "HEAD", ["_ping"]) => send(stream, 200, "text/plain", b"OK"),
+            ("POST", ["build"]) => self.docker_build(stream, req),
             ("GET", ["version"]) => ok(stream, 200, &self.docker_version()),
             ("GET", ["info"]) => ok(stream, 200, &self.docker_info()),
             ("GET", ["containers", "json"]) => {
@@ -1173,6 +1181,128 @@ impl Server {
         spec["ExitCode"] = json!(status.code().unwrap_or(-1));
         std::fs::write(self.note_path(&name), spec.to_string())?;
         stream.shutdown(std::net::Shutdown::Both)
+    }
+
+    /// `docker build`, as the classic builder sends it: the context as a
+    /// tar in the body, everything else in the query. Unpacked, built by
+    /// this engine's own `build`, and its output sent back a line at a
+    /// time as it is produced.
+    // ponytail: the context is held in memory, so it is bounded by
+    // `MAX_UPLOAD`. Stream the body into `tar` if contexts outgrow it.
+    fn docker_build(&self, stream: &mut TcpStream, req: &http::Request) -> std::io::Result<()> {
+        use std::process::{Command, Stdio};
+        let mut b = [0u8; 8];
+        File::open("/dev/urandom")?.read_exact(&mut b)?;
+        let dir = std::env::temp_dir().join(format!(
+            "rustainer-build-{}",
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        // Removed however this function is left.
+        struct Gone(PathBuf);
+        impl Drop for Gone {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _gone = Gone(dir.clone());
+        // `tar` itself refuses members that would land outside `dir`.
+        let mut tar = Command::new("tar")
+            .arg("-x")
+            .arg("-C")
+            .arg(&dir)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = tar.stdin.take() {
+            let _ = stdin.write_all(&req.body);
+        }
+        let unpacked = tar.wait_with_output()?;
+        if !unpacked.status.success() {
+            let why = String::from_utf8_lossy(&unpacked.stderr);
+            return fail(stream, 400, &format!("unpacking the build context: {why}"));
+        }
+
+        let mut cmd = Command::new(&self.exe);
+        if let Some(root) = &self.root_arg {
+            cmd.arg("--root").arg(root);
+        }
+        cmd.arg("build");
+        // ponytail: one name per build. `-t a -t b` tags the first; add
+        // the rest when the engine has a `tag` command to do it with.
+        let tag = req.param("t").filter(|t| is_name(t));
+        if let Some(t) = &tag {
+            cmd.arg("-t").arg(t);
+        }
+        // A name inside the context, never a way out of it.
+        let file = req
+            .param("dockerfile")
+            .filter(|f| is_name(f) && !f.split('/').any(|p| p == ".."))
+            .unwrap_or_else(|| "Dockerfile".into());
+        cmd.arg("-f").arg(dir.join(file));
+        let args: Value = req
+            .param("buildargs")
+            .and_then(|a| serde_json::from_str(&a).ok())
+            .unwrap_or(Value::Null);
+        for (k, v) in args.as_object().into_iter().flatten() {
+            if let Some(v) = v.as_str() {
+                cmd.arg("--build-arg").arg(format!("{k}={v}"));
+            }
+        }
+        if let Some(t) = req.param("target").filter(|t| is_name(t)) {
+            cmd.arg("--target").arg(t);
+        }
+        if let Some(n) = req
+            .param("networkmode")
+            .filter(|n| is_name(n) && n != "default")
+        {
+            cmd.arg("--network").arg(n);
+        }
+        if truthy(req.param("nocache")) {
+            cmd.arg("--no-cache");
+        }
+        cmd.arg(&dir);
+
+        // One pipe for both outputs, so the lines arrive in the order
+        // they were written.
+        let (mut out, w) = std::io::pipe()?;
+        let mut child = cmd
+            .stdin(Stdio::null())
+            .stdout(w.try_clone()?)
+            .stderr(w)
+            .spawn()?;
+        drop(cmd);
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\n\
+                 Content-Type: application/json\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )?;
+        let mut say = |v: Value| {
+            stream
+                .write_all(format!("{v}\r\n").as_bytes())
+                .and_then(|()| stream.flush())
+        };
+        let mut buf = vec![0u8; 8192];
+        let mut last = String::new();
+        while let Ok(n) = out.read(&mut buf)
+            && n > 0
+        {
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            if let Some(l) = text.lines().rfind(|l| !l.trim().is_empty()) {
+                last = l.trim().to_owned();
+            }
+            say(json!({ "stream": text }))?;
+        }
+        if child.wait()?.success() {
+            match tag {
+                Some(t) => say(json!({ "stream": format!("Successfully tagged {t}\n") })),
+                None => Ok(()),
+            }
+        } else {
+            say(json!({ "errorDetail": { "message": last }, "error": last }))
+        }
     }
 
     /// The three built-in modes and every network that was created,

@@ -562,8 +562,10 @@ checks, by running the real `docker` CLI with no Docker daemon in
 sight. A created-but-not-started container is a note on disk until it
 is started, because this engine has one step where Docker has two.
 Everything else is answered with a 501 that names the request, so a
-tool finds out at the call that is missing: builds through the API,
-the event stream, and swarm. `docker run -it`, `docker exec -it` and
+tool finds out at the call that is missing: BuildKit sessions, the
+event stream, and swarm. `docker build` works through the classic
+builder's protocol, which this server asks the client for: the context
+arrives as a tar and this engine's own `build` does the work. `docker run -it`, `docker exec -it` and
 `-i` work: the client's connection becomes the container's terminal, or
 its pipes, and a resize of the window reaches it.
 

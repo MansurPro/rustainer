@@ -157,12 +157,37 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, Error> {
         }
     }
     let path_only = target.split('?').next().unwrap_or("");
-    let is_upload = method == "PUT" || (method == "POST" && path_only.ends_with("/import"));
-    if content_length > if is_upload { MAX_UPLOAD } else { MAX_BODY } {
+    let is_upload = method == "PUT"
+        || (method == "POST" && (path_only.ends_with("/import") || path_only.ends_with("/build")));
+    let limit = if is_upload { MAX_UPLOAD } else { MAX_BODY };
+    if content_length > limit {
         return Err(Error::BodyTooLarge);
     }
+    let chunked = headers
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
     let mut body = vec![0u8; content_length];
-    if content_length > 0 {
+    if chunked {
+        // A body sent as it is produced, which is how a build context
+        // arrives: a size in hex, that many bytes, a blank line, again.
+        loop {
+            line.clear();
+            r.by_ref().take(MAX_LINE as u64).read_line(&mut line)?;
+            let size = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size, 16).map_err(|_| Error::Malformed)?;
+            if body.len() + size > limit {
+                return Err(Error::BodyTooLarge);
+            }
+            let at = body.len();
+            body.resize(at + size, 0);
+            r.read_exact(&mut body[at..])?;
+            line.clear();
+            r.by_ref().take(MAX_LINE as u64).read_line(&mut line)?;
+            if size == 0 {
+                break;
+            }
+        }
+    } else if content_length > 0 {
         r.read_exact(&mut body)?;
     }
 
