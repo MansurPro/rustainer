@@ -1,0 +1,150 @@
+#!/bin/bash
+# Stage 25 success test - the `docker` command line, talking to this engine.
+#
+#   sudo bash scripts/stage25-success-test.sh
+#
+# `rustainer serve` answers the Docker Engine API as far as the docker
+# CLI needs it: a request arrives in Docker's vocabulary, becomes the
+# same rustainer command a person would type, and the answer goes back
+# in Docker's shapes. The test is therefore not of an API but of the
+# program people already have in their fingers: every assertion below is
+# `docker <something>` with DOCKER_HOST pointed here, and what it checks
+# is what that command printed and how it exited.
+#
+# It needs a docker CLI and nothing else of Docker's: no daemon is
+# running, and if one is, it is not the one being asked.
+
+set -u
+cd "$(dirname "$0")/.." || exit 1
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/rustainer-target}"
+
+PASS=0
+FAIL=0
+SKIP=0
+ok() { PASS=$((PASS + 1)); echo "  PASS  $1"; }
+bad() { FAIL=$((FAIL + 1)); echo "  FAIL  $1"; }
+skip() { SKIP=$((SKIP + 1)); echo "  SKIP  $1"; }
+check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"; fi; }
+contains() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1 (got '$(echo "$2" | head -c 160)')" ;; esac; }
+
+[ "$(uname -s)" = Linux ] || { echo "needs Linux" >&2; exit 2; }
+command -v curl >/dev/null 2>&1 || { echo "needs curl" >&2; exit 2; }
+DOCKER="${DOCKER_CLI:-$(command -v docker 2>/dev/null || true)}"
+if [ -z "$DOCKER" ] || [ ! -x "$DOCKER" ]; then
+    echo "  SKIP  no docker CLI on this machine; nothing to drive this engine with"
+    echo
+    echo "0 passed, 0 failed, 1 skipped"
+    exit 0
+fi
+
+B="${RUSTAINER_BIN:-}"
+if [ -z "$B" ]; then
+    cargo build --release --quiet || exit 1
+    B="$CARGO_TARGET_DIR/release/rustainer"
+fi
+[ -x "$B" ] || { echo "no rustainer binary at '$B'" >&2; exit 2; }
+
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/rustainer-stage25.XXXXXX")
+MOUNTED_TMPFS=no
+if [ "$(stat -fc %T "$SCRATCH")" = overlayfs ]; then
+    mount -t tmpfs -o size=2g tmpfs "$SCRATCH" 2>/dev/null && MOUNTED_TMPFS=yes
+fi
+export RUSTAINER_ROOT="$SCRATCH/state"
+export RUSTAINER_IMAGE_ROOT="$SCRATCH/images"
+mkdir -p "$RUSTAINER_IMAGE_ROOT"
+SERVE_PID=
+cleanup() {
+    [ -n "$SERVE_PID" ] && kill "$SERVE_PID" 2>/dev/null
+    "$B" ps -a 2>/dev/null | tail -n +2 | awk '{print $1}' \
+        | while read -r c; do [ -n "$c" ] && "$B" rm --force "$c" >/dev/null 2>&1; done
+    if [ "$MOUNTED_TMPFS" = yes ]; then
+        for _ in 1 2 3 4 5 6; do umount "$SCRATCH" 2>/dev/null && break; sleep 0.5; done
+    fi
+    rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+echo "kernel $(uname -r) $(uname -m), uid $(id -u), $("$DOCKER" --version 2>/dev/null | cut -c1-40)"
+
+# shellcheck source=scripts/registry-fallback.sh
+. "$(dirname "$0")/registry-fallback.sh"
+try_pull alpine:3.21
+case $? in
+    0) IMG=$PULLED ;;
+    2) echo "every registry rate-limited this address" >&2; exit 2 ;;
+    *) echo "cannot pull an image: $PULL_ERR" >&2; exit 2 ;;
+esac
+
+PORT=$((41000 + ($$ % 9000)))
+"$B" serve --addr "127.0.0.1:$PORT" > "$SCRATCH/serve.log" 2>&1 &
+SERVE_PID=$!
+for _ in $(seq 60); do curl -fsS "http://127.0.0.1:$PORT/_ping" >/dev/null 2>&1 && break; sleep 0.2; done
+curl -fsS "http://127.0.0.1:$PORT/_ping" >/dev/null 2>&1 || { echo "the server did not start"; cat "$SCRATCH/serve.log"; exit 2; }
+export DOCKER_HOST="tcp://127.0.0.1:$PORT"
+# A hard limit on every call: a client waiting on a server that never
+# answers is the failure this protocol is most prone to, and it must
+# show up as a failed assertion and not as a job that never ends.
+D() { timeout -s KILL 60 "$DOCKER" "$@"; }
+
+echo
+echo "1. The client finds a server it can talk to"
+contains "docker version names this engine's API" \
+    "$(D version --format '{{.Server.APIVersion}} {{.Server.Os}}' 2>&1)" "1.43 linux"
+contains "docker info answers" "$(D info --format '{{.OperatingSystem}}' 2>&1)" "rustainer"
+contains "docker images lists what is in the store" "$(D images 2>&1)" "alpine"
+
+echo
+echo "2. A container, start to finish"
+ID=$(D run -d --name web --network none -e GREETING=hi "$IMG" sh -c 'echo started; echo "to stderr" >&2; sleep 300' 2>&1 | tail -1)
+check "docker run -d prints the container's id" "$ID" "web"
+contains "docker ps shows it running" "$(D ps --format '{{.Names}} {{.State}}' 2>&1)" "web running"
+sleep 0.5
+check "docker logs has its standard output" "$(D logs web 2>/dev/null)" "started"
+check "and its standard error, as standard error" "$(D logs web 2>&1 >/dev/null)" "to stderr"
+check "docker exec runs a command in it, with its environment" \
+    "$(D exec web sh -c 'echo "$GREETING from inside"' 2>&1)" "hi from inside"
+D exec web sh -c 'exit 3' >/dev/null 2>&1
+check "and passes back its exit status" "$?" "3"
+check "docker inspect says it is running" "$(D inspect -f '{{.State.Status}} {{.State.Running}}' web 2>&1)" "running true"
+D stop -t 1 web >/dev/null 2>&1
+check "docker stop stops it" "$?" "0"
+contains "docker ps -a shows how it ended" "$(D ps -a --format '{{.Names}} {{.Status}}' 2>&1)" "web Exited (137)"
+check "docker ps alone no longer lists it" "$(D ps -q 2>&1 | wc -l | tr -d ' ')" "0"
+D rm web >/dev/null 2>&1
+check "docker rm removes it" "$(D ps -a -q 2>&1 | wc -l | tr -d ' ')" "0"
+
+echo
+echo "3. In the foreground"
+OUT=$(D run --rm --network none "$IMG" sh -c 'echo out; echo err >&2; exit 7' 2>"$SCRATCH/err.txt"); RC=$?
+check "docker run shows the container's output" "$OUT" "out"
+check "keeps standard error apart" "$(cat "$SCRATCH/err.txt")" "err"
+check "and exits with the container's status" "$RC" "7"
+check "--rm leaves nothing behind" "$(D ps -a -q 2>&1 | wc -l | tr -d ' ')" "0"
+mkdir -p "$SCRATCH/share"; echo "from the host" > "$SCRATCH/share/f"
+check "-v, -w and -e mean what they mean to Docker" \
+    "$(D run --rm --network none -v "$SCRATCH/share:/data:ro" -w /data -e WHO=there "$IMG" sh -c 'echo "$(pwd) $(cat f) $WHO"' 2>&1)" \
+    "/data from the host there"
+
+echo
+echo "4. Created and not started"
+D create --name later --network none "$IMG" echo "ran later" >/dev/null 2>&1
+contains "docker create makes a container that is not running" "$(D ps -a --format '{{.Names}} {{.State}}' 2>&1)" "later created"
+check "docker start -a runs it and shows what it printed" "$(D start -a later 2>&1)" "ran later"
+D rm later >/dev/null 2>&1
+check "a second container of one name is refused" \
+    "$(D create --name twice --network none "$IMG" true >/dev/null 2>&1; D create --name twice --network none "$IMG" true 2>&1 | grep -c 'already in use')" "1"
+D rm twice >/dev/null 2>&1
+
+echo
+echo "5. What is not there says so"
+contains "an unsupported call is named, not hung on or half-answered" \
+    "$(D network ls 2>&1)" "not implemented by rustainer"
+contains "a container that does not exist is Docker's own error" \
+    "$(D logs nosuch 2>&1)" "No such container"
+contains "a name that is really a flag is refused, not passed on" \
+    "$(curl -sS -X POST "http://127.0.0.1:$PORT/v1.43/containers/--privileged/stop" 2>&1)" "not a valid name"
+contains "this server's own page is still where it was" \
+    "$(curl -fsS "http://127.0.0.1:$PORT/api/system" 2>&1)" '"kernel"'
+
+echo
+echo "$PASS passed, $FAIL failed, $SKIP skipped"
+[ "$FAIL" -eq 0 ]

@@ -34,6 +34,7 @@
 //! binds `127.0.0.1` by default for that reason, and an address that is
 //! not loopback produces a warning naming exactly what is being exposed.
 
+mod docker;
 pub mod http;
 
 use std::io::Read;
@@ -115,6 +116,11 @@ impl Server {
                 "text/html; charset=utf-8",
                 INDEX_HTML.as_bytes(),
             );
+        }
+
+        // A request in Docker's vocabulary is answered in it.
+        if let Some(answer) = self.docker(stream, req) {
+            return answer;
         }
 
         match (method, path) {

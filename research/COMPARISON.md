@@ -481,9 +481,15 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   address.
 - **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
 - **`commit`, `save`/`load`, `cp`, `diff`, `top`, `stats`.**
-- **Multi-extent rootless** — `/etc/subuid` ranges and the setuid helpers are
-  explicitly not implemented; rootless here maps exactly one id, so an image
-  that wants two different non-root uids cannot run unprivileged.
+- **Most of Docker's API.** `rustainer serve` answers the part of the
+  Docker Engine API that the `docker` CLI's everyday commands use - `run`,
+  `ps`, `logs`, `exec`, `inspect`, `stop`, `rm`, `pull`, `images` - and
+  stage 25 drives it with the real CLI. That is enough for a person's
+  hands and for scripts built on those commands. It is not enough for a
+  tool that expects the whole API: builds, networks and volumes as
+  objects, the event stream and interactive terminals are answered with
+  a named 501, and nothing has been run against it except the CLI - no
+  Testcontainers, no IDE integration, no Compose-through-the-API.
 - **A stable API.** `rustainer serve` speaks its own small JSON, not Docker's
   Engine API, so nothing built against `/v1.4x/containers/json` works.
 
