@@ -10,15 +10,14 @@
 //!
 //! # What is here
 //!
-//! `version`, `info`, `ps`, `create`/`start`/`run`, `logs`, `attach`
-//! (output only), `wait`, `stop`, `kill`, `restart`, `rm`, `inspect`,
-//! `exec` (not interactive), `images`, `pull`, `rmi`, `image inspect`,
+//! `version`, `info`, `ps`, `create`/`start`/`run`, `logs`, `attach`, `wait`, `stop`, `kill`, `restart`, `rm`, `inspect`,
+//! `exec`, `run -it` and `exec -it`, `images`, `pull`, `rmi`, `image inspect`,
 //! `network ls|create|inspect|rm`, `volume ls|create|inspect|rm`.
 //!
 //! # What is not, and is answered as such
 //!
 //! Anything else gets Docker's own error shape and a 501, naming the
-//! request: builds through the API, events, interactive terminals, swarm. A client told plainly that a
+//! request: builds through the API, events, swarm. A client told plainly that a
 //! call is not implemented fails where the problem is.
 //!
 //! # One difference of kind
@@ -27,9 +26,13 @@
 //! one. A created container is therefore a note on disk - the request,
 //! kept - until it is started, at which point it becomes a `run`.
 
+use std::collections::BTreeMap;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::TcpStream;
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use rustainer_core::state::{State, Status};
@@ -99,6 +102,126 @@ fn is_name(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphanumeric())
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "_.-/:@".contains(c))
+}
+
+/// What a process started for a client is given as its three streams,
+/// and this server's ends of them.
+struct Wires {
+    child: [OwnedFd; 3],
+    input: File,
+    out: File,
+    /// `None` with a terminal: there is one stream, not two.
+    err: Option<File>,
+}
+
+/// Containers attached to before they were started: the streams the
+/// client is already holding the other end of, waiting for `start`.
+static WAITING: Mutex<BTreeMap<String, [OwnedFd; 3]>> = Mutex::new(BTreeMap::new());
+/// Live terminals by container or exec id, so a resize can find one.
+static TERMINALS: Mutex<BTreeMap<String, File>> = Mutex::new(BTreeMap::new());
+
+fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A terminal, or three pipes.
+fn wires(tty: bool) -> std::io::Result<Wires> {
+    if tty {
+        let pty =
+            rustainer_core::pty::open().map_err(|_| std::io::Error::other("allocating a pty"))?;
+        // The slave is made to cross an execve. It must cross only the
+        // one it is handed to: any other command this server starts
+        // meanwhile would keep the terminal open after its session.
+        rustix::io::fcntl_setfd(&pty.slave, rustix::io::FdFlags::CLOEXEC)?;
+        let child = [pty.slave.try_clone()?, pty.slave.try_clone()?, pty.slave];
+        let out = File::from(pty.master);
+        return Ok(Wires {
+            child,
+            input: out.try_clone()?,
+            out,
+            err: None,
+        });
+    }
+    let (stdin_r, stdin_w) = std::io::pipe()?;
+    let (out_r, out_w) = std::io::pipe()?;
+    let (err_r, err_w) = std::io::pipe()?;
+    Ok(Wires {
+        child: [stdin_r.into(), out_w.into(), err_w.into()],
+        input: File::from(OwnedFd::from(stdin_w)),
+        out: File::from(OwnedFd::from(out_r)),
+        err: Some(File::from(OwnedFd::from(err_r))),
+    })
+}
+
+/// Carry a session until its output ends: what the client types to the
+/// process, what the process prints to the client - raw for a
+/// terminal, framed when standard error is a stream of its own.
+fn relay(stream: &TcpStream, input: File, out: File, err: Option<File>, stdin: bool) {
+    if stdin && let Ok(mut from) = stream.try_clone() {
+        let mut input = input;
+        // Ends when the client stops sending; dropping `input` is then
+        // the end-of-file the process reads.
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut from, &mut input);
+        });
+    } else {
+        drop(input);
+    }
+    let framed = err.is_some();
+    // One writer at a time, so two frames never interleave.
+    let to = Mutex::new(stream);
+    let to = &to;
+    std::thread::scope(|scope| {
+        let pump = |mut f: File, kind: u8| {
+            move || {
+                let mut buf = vec![0u8; 32 * 1024];
+                // A terminal whose last process has gone reads as an
+                // error, a pipe as zero: both are the end.
+                while let Ok(n) = f.read(&mut buf)
+                    && n > 0
+                {
+                    let guard = locked(to);
+                    let mut s: &TcpStream = &guard;
+                    let sent = if framed {
+                        let mut head = [kind, 0, 0, 0, 0, 0, 0, 0];
+                        head[4..].copy_from_slice(&(n as u32).to_be_bytes());
+                        s.write_all(&head).and_then(|()| s.write_all(&buf[..n]))
+                    } else {
+                        s.write_all(&buf[..n])
+                    };
+                    if sent.and_then(|()| s.flush()).is_err() {
+                        break;
+                    }
+                }
+            }
+        };
+        if let Some(e) = err {
+            scope.spawn(pump(e, 2));
+        }
+        pump(out, 1)();
+    });
+}
+
+/// The answer that turns a request's connection into a session's.
+fn hijack(stream: &mut TcpStream, req: &http::Request, tty: bool) -> std::io::Result<()> {
+    let kind = if tty {
+        "raw-stream"
+    } else {
+        "multiplexed-stream"
+    };
+    let head = if req.header("upgrade").is_some() {
+        format!(
+            "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.{kind}\r\n\
+             Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
+        )
+    } else {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.{kind}\r\n\
+             Connection: close\r\n\r\n"
+        )
+    };
+    stream.write_all(head.as_bytes())?;
+    stream.flush()
 }
 
 fn truthy(v: Option<String>) -> bool {
@@ -192,7 +315,22 @@ impl Server {
                 self.docker_simple(stream, id, &["restart", id])
             }
             ("POST", ["containers", id, "wait"]) => self.docker_wait(stream, id),
-            ("POST", ["containers", id, "attach"]) => self.docker_follow(stream, req, id, true),
+            ("POST", ["containers", id, "attach"]) => self.docker_attach(stream, req, id),
+            ("POST", ["containers" | "exec", id, "resize"]) => {
+                let size = |k| req.param(k).and_then(|v| v.parse::<u16>().ok());
+                if let (Some(h), Some(w)) = (size("h"), size("w")) {
+                    let key = match parts[0] {
+                        "exec" => format!("exec-{id}"),
+                        _ => (*id).to_owned(),
+                    };
+                    if let Some(t) = locked(&TERMINALS).get(&key)
+                        && let Ok(fd) = t.try_clone()
+                    {
+                        let _ = rustainer_core::pty::set_size(&fd.into(), h, w);
+                    }
+                }
+                empty(stream, 200)
+            }
             ("GET", ["containers", id, "logs"]) => {
                 let follow = truthy(req.param("follow"));
                 self.docker_follow(stream, req, id, follow)
@@ -647,7 +785,34 @@ impl Server {
         let Some(spec) = self.read_note(id) else {
             return fail(stream, 404, &format!("No such container: {id}"));
         };
-        let args = Self::run_args(id, &spec);
+        let mut args = Self::run_args(id, &spec);
+        if let Some([stdin, out, err]) = locked(&WAITING).remove(id) {
+            // Someone is attached and holding the other ends: run it in
+            // the foreground on those, and let them see it through.
+            args[1] = if spec["Tty"] == true { "-it" } else { "-i" }.into();
+            let mut cmd = std::process::Command::new(&self.exe);
+            if let Some(root) = &self.root_arg {
+                cmd.arg("--root").arg(root);
+            }
+            let mut child = cmd
+                .args(&args)
+                .stdin(stdin)
+                .stdout(out)
+                .stderr(err)
+                .spawn()?;
+            drop(cmd);
+            let (dir, note) = (self.paths.dir(id), self.note_path(id));
+            let mut spec = spec;
+            std::thread::spawn(move || {
+                let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(125);
+                // It never became a container: whoever waits is told so.
+                if !dir.exists() {
+                    spec["Failed"] = json!(code.max(1));
+                    let _ = std::fs::write(note, spec.to_string());
+                }
+            });
+            return empty(stream, 204);
+        }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (code, _, err) = self.capture(&args);
         match code {
@@ -733,6 +898,20 @@ impl Server {
                 Ok(_) => seen = true,
                 // Removed while being waited on, or never started and
                 // then deleted: there is no status to report.
+                Err(_) if self.read_note(id).is_some_and(|n| n["Failed"].is_number()) => {
+                    let code = self
+                        .read_note(id)
+                        .map_or(json!(125), |n| n["Failed"].clone());
+                    if let Some(mut n) = self.read_note(id) {
+                        if n["HostConfig"]["AutoRemove"] == true {
+                            let _ = std::fs::remove_file(self.note_path(id));
+                        } else if let Some(o) = n.as_object_mut() {
+                            o.remove("Failed");
+                            let _ = std::fs::write(self.note_path(id), n.to_string());
+                        }
+                    }
+                    break json!({ "StatusCode": code });
+                }
                 Err(_) if seen || !self.note_path(id).exists() => {
                     break json!({ "StatusCode": 0,
                                   "Error": { "Message": format!("No such container: {id}") } });
@@ -743,6 +922,37 @@ impl Server {
         };
         stream.write_all(answer.to_string().as_bytes())?;
         stream.flush()
+    }
+
+    /// `attach`. To a container that is running, or was created without
+    /// a terminal or an open stdin, it is its output files followed. To
+    /// one created with either and not started yet - which is what
+    /// `docker run -it` and `docker run -i` do - it is the making of the
+    /// streams that `start` will then run the container on.
+    fn docker_attach(
+        &self,
+        stream: &mut TcpStream,
+        req: &http::Request,
+        id: &str,
+    ) -> std::io::Result<()> {
+        let note = self.read_note(id).unwrap_or(Value::Null);
+        let tty = note["Tty"] == true;
+        let stdin = truthy(req.param("stdin")) && note["OpenStdin"] == true;
+        if self.paths.dir(id).exists() || !(tty || stdin) {
+            return self.docker_follow(stream, req, id, true);
+        }
+        let w = wires(tty)?;
+        if tty {
+            locked(&TERMINALS).insert(id.to_owned(), w.out.try_clone()?);
+        }
+        locked(&WAITING).insert(id.to_owned(), w.child);
+        hijack(stream, req, tty)?;
+        // ponytail: a client that attaches and never starts leaves this
+        // thread waiting on streams nobody will open. Give the wait a
+        // deadline if a tool turns out to do that.
+        relay(stream, w.input, w.out, w.err, stdin);
+        locked(&TERMINALS).remove(id);
+        stream.shutdown(std::net::Shutdown::Both)
     }
 
     /// `logs`, `logs --follow` and `attach`: the container's two output
@@ -894,10 +1104,8 @@ impl Server {
         ok(stream, 201, &json!({ "Id": eid }))
     }
 
-    /// Run the command and hand back what it printed.
-    // ponytail: collected and sent when the command ends, not streamed,
-    // and with no stdin. Wire it to the pty relay the page's terminal
-    // already uses if `docker exec -it` is wanted through this door.
+    /// Run the command on streams the client holds the other ends of:
+    /// a terminal for `-t`, pipes otherwise, stdin carried if asked.
     fn docker_exec_start(
         &self,
         stream: &mut TcpStream,
@@ -908,39 +1116,63 @@ impl Server {
         let Some(mut spec) = self.read_note(&name) else {
             return fail(stream, 404, &format!("No such exec instance: {eid}"));
         };
-        let container = spec["Container"].as_str().unwrap_or("").to_owned();
-        let mut args: Vec<String> = vec!["exec".into()];
-        for e in spec["Env"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            args.extend(["-e".to_owned(), e.to_owned()]);
+        let start: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+        let tty = spec["Tty"] == true;
+        let stdin = spec["AttachStdin"] == true;
+        let mut cmd = std::process::Command::new(&self.exe);
+        if let Some(root) = &self.root_arg {
+            cmd.arg("--root").arg(root);
         }
-        args.push(container);
-        args.extend(
-            spec["Cmd"]
-                .as_array()
+        cmd.arg("exec");
+        match (tty, stdin) {
+            (true, _) => drop(cmd.arg("-it")),
+            (false, true) => drop(cmd.arg("-i")),
+            (false, false) => {}
+        }
+        let strs = |v: &Value| -> Vec<String> {
+            v.as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|c| c.as_str().map(str::to_owned)),
-        );
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        let (code, out, err) = self.capture(&args);
-        spec["ExitCode"] = json!(code);
-        std::fs::write(self.note_path(&name), spec.to_string())?;
-        let head = if req.header("upgrade").is_some() {
-            "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\
-             Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
-        } else {
-            "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\
-             Connection: close\r\n\r\n"
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect()
         };
-        stream.write_all(head.as_bytes())?;
-        frame(stream, 1, &out)?;
-        frame(stream, 2, &err)?;
-        stream.flush()
+        for e in strs(&spec["Env"]) {
+            cmd.arg("-e").arg(e);
+        }
+        for (key, flag) in [("User", "--user"), ("WorkingDir", "--workdir")] {
+            if let Some(v) = spec[key].as_str().filter(|v| !v.is_empty()) {
+                cmd.arg(flag).arg(v);
+            }
+        }
+        cmd.arg(spec["Container"].as_str().unwrap_or(""));
+        cmd.args(strs(&spec["Cmd"]));
+        if start["Detach"] == true {
+            use std::process::Stdio;
+            let mut child = cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()?;
+            std::thread::spawn(move || drop(child.wait()));
+            return empty(stream, 200);
+        }
+        let w = wires(tty)?;
+        let [i, o, e] = w.child;
+        let mut child = cmd.stdin(i).stdout(o).stderr(e).spawn()?;
+        // This server's copies of the child's ends, or the output never ends.
+        drop(cmd);
+        if tty {
+            locked(&TERMINALS).insert(name.clone(), w.out.try_clone()?);
+        }
+        hijack(stream, req, tty)?;
+        relay(stream, w.input, w.out, w.err, stdin);
+        locked(&TERMINALS).remove(&name);
+        let status = child.wait()?;
+        // Written before the connection closes: the client asks for the
+        // exit code the moment it does.
+        spec["ExitCode"] = json!(status.code().unwrap_or(-1));
+        std::fs::write(self.note_path(&name), spec.to_string())?;
+        stream.shutdown(std::net::Shutdown::Both)
     }
 
     /// The three built-in modes and every network that was created,
