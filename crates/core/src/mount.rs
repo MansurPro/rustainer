@@ -808,7 +808,18 @@ pub fn plan(
             target: cstr(&join(&rootfs, "dev/pts"))?,
             fstype: CString::new("devpts").unwrap(),
             flags: sys::MountFlags::NOSUID | sys::MountFlags::NOEXEC,
-            data: Some(CString::new("newinstance,ptmxmode=0666,mode=0620,gid=5").unwrap()),
+            // `gid=5` is the tty group, and the kernel refuses a gid
+            // that is not mapped - which, for a user with one id, is
+            // every gid but their own. Without it there is still a
+            // devpts, owned by that one user.
+            data: Some(
+                CString::new(if gid_is_mapped(5) {
+                    "newinstance,ptmxmode=0666,mode=0620,gid=5"
+                } else {
+                    "newinstance,ptmxmode=0666,mode=0620"
+                })
+                .unwrap(),
+            ),
         },
         true,
         "mounting devpts",
@@ -1329,6 +1340,17 @@ pub fn pivot(rootfs: &std::ffi::CStr) -> Result<(), Errno> {
     drop(oldroot);
     drop(newroot);
     Ok(())
+}
+
+/// Whether `gid` means anything in this user namespace.
+fn gid_is_mapped(gid: u32) -> bool {
+    std::fs::read_to_string("/proc/self/gid_map").is_ok_and(|map| {
+        map.lines().any(|l| {
+            let mut n = l.split_whitespace().filter_map(|x| x.parse::<u32>().ok());
+            matches!((n.next(), n.next(), n.next()), (Some(start), _, Some(count))
+                if gid >= start && gid - start < count)
+        })
+    })
 }
 
 #[cfg(test)]

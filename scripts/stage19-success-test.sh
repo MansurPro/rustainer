@@ -113,6 +113,11 @@ check "stty size inside matches the terminal outside" \
     "$(drive 40 123 -- "$B" exec -t "$ID" /bin/sh -c 'stty size' | nocr | tail -1)" \
     "40 123"
 
+# The terminal of an exec is made in the container's own devpts, so it
+# has a name there. A host-side pty works but answers "not a tty".
+contains "an exec's terminal has a name inside the container" \
+    "$(drive 24 80 -- "$B" exec -t "$ID" /bin/sh -c 'tty' | nocr | tail -1)" "/dev/pts/"
+
 echo
 echo "4. ^C becomes SIGINT inside, not the byte 0x03"
 # This is what the controlling terminal buys, and it needs BOTH setsid

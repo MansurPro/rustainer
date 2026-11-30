@@ -25,6 +25,10 @@
 //! `ps` shows `?` for the tty column. Programs that ask "am I a terminal"
 //! are unaffected; programs that ask "which terminal am I" are. That is
 //! the trade, and it is written here rather than discovered later.
+//!
+//! `exec -t` does not pay it: the container exists by then, so its pty
+//! is opened in the container's own instance ([`open_in`]). `run -t`
+//! still does, because its terminal is made before the container is.
 
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
@@ -59,6 +63,40 @@ pub fn open() -> Result<Pty, Errno> {
         // NOT O_CLOEXEC: this is about to become the container's stdio
         // across an execve.
         let s = libc::open(name.as_ptr().cast(), libc::O_RDWR | libc::O_NOCTTY);
+        if s < 0 {
+            return Err(last());
+        }
+        Ok(Pty {
+            master,
+            slave: OwnedFd::from_raw_fd(s),
+        })
+    }
+}
+
+/// Allocate a pty in the `devpts` instance of a container that is
+/// already running, so the terminal has a name there: `tty` prints
+/// `/dev/pts/N` and `ps` has a tty column to fill.
+///
+/// Through `/proc/<pid>/root`, which is the container's root as seen
+/// from here, and with `TIOCGPTPEER`, which hands back the slave of a
+/// master without going through a path this process cannot see.
+pub fn open_in(init_pid: i32) -> Result<Pty, Errno> {
+    let path = format!("/proc/{init_pid}/root/dev/pts/ptmx\0");
+    // SAFETY: each call is a plain syscall on a descriptor we own, and
+    // `path` is NUL-terminated above.
+    unsafe {
+        let m = libc::open(
+            path.as_ptr().cast(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
+        );
+        if m < 0 {
+            return Err(last());
+        }
+        let master = OwnedFd::from_raw_fd(m);
+        if libc::unlockpt(m) < 0 {
+            return Err(last());
+        }
+        let s = libc::ioctl(m, libc::TIOCGPTPEER, libc::O_RDWR | libc::O_NOCTTY);
         if s < 0 {
             return Err(last());
         }
