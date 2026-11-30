@@ -556,13 +556,14 @@ docker ps; docker logs web; docker exec web nginx -v; docker stop web; docker rm
 `version`, `info`, `ps`, `create`, `start`, `run` (detached and in the
 foreground, with `-e`, `-v`, `-p`, `-w`, `--rm`, limits and restart
 policies), `logs`, `wait`, `stop`, `kill`, `restart`, `rm`, `inspect`,
-`exec`, `images`, `pull`, `rmi` and `image inspect` - what stage 25
+`exec`, `images`, `pull`, `rmi`, `image inspect`, and `network` and
+`volume` `ls`, `create`, `inspect` and `rm` - what stage 25
 checks, by running the real `docker` CLI with no Docker daemon in
 sight. A created-but-not-started container is a note on disk until it
 is started, because this engine has one step where Docker has two.
 Everything else is answered with a 501 that names the request, so a
 tool finds out at the call that is missing: builds through the API,
-networks and volumes as objects, the event stream, interactive
+the event stream, interactive
 terminals (`-it`), and swarm. `docker exec` collects the command's
 output and returns it when the command ends.
 

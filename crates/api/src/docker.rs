@@ -12,13 +12,13 @@
 //!
 //! `version`, `info`, `ps`, `create`/`start`/`run`, `logs`, `attach`
 //! (output only), `wait`, `stop`, `kill`, `restart`, `rm`, `inspect`,
-//! `exec` (not interactive), `images`, `pull`, `rmi`, `image inspect`.
+//! `exec` (not interactive), `images`, `pull`, `rmi`, `image inspect`,
+//! `network ls|create|inspect|rm`, `volume ls|create|inspect|rm`.
 //!
 //! # What is not, and is answered as such
 //!
 //! Anything else gets Docker's own error shape and a 501, naming the
-//! request: builds through the API, networks and volumes as objects,
-//! events, interactive terminals, swarm. A client told plainly that a
+//! request: builds through the API, events, interactive terminals, swarm. A client told plainly that a
 //! call is not implemented fails where the problem is.
 //!
 //! # One difference of kind
@@ -154,7 +154,16 @@ impl Server {
         let path = versioned.unwrap_or(req.path.trim_start_matches('/'));
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
         let first = parts.first().copied().unwrap_or("");
-        let ours = ["_ping", "version", "info", "containers", "images", "exec"];
+        let ours = [
+            "_ping",
+            "version",
+            "info",
+            "containers",
+            "images",
+            "exec",
+            "networks",
+            "volumes",
+        ];
         if versioned.is_none() && !ours.contains(&first) {
             return None;
         }
@@ -219,6 +228,100 @@ impl Server {
                 match code {
                     0 => ok(stream, 200, &json!([{ "Untagged": name }])),
                     _ => fail(stream, 404, &String::from_utf8_lossy(&err)),
+                }
+            }
+            ("GET", ["networks"]) => ok(stream, 200, &Value::Array(self.docker_networks())),
+            ("GET", ["networks", name]) => {
+                match self
+                    .docker_networks()
+                    .into_iter()
+                    .find(|n| n["Name"] == *name)
+                {
+                    Some(n) => ok(stream, 200, &n),
+                    None => fail(stream, 404, &format!("network {name} not found")),
+                }
+            }
+            ("POST", ["networks", "create"]) => {
+                let spec: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let Some(name) = spec["Name"].as_str().filter(|n| is_name(n)) else {
+                    return Some(fail(stream, 400, "a network name is required"));
+                };
+                let mut args = vec!["network", "create", name];
+                if let Some(subnet) = spec["IPAM"]["Config"][0]["Subnet"]
+                    .as_str()
+                    .filter(|s| is_name(s))
+                {
+                    args.extend(["--subnet", subnet]);
+                }
+                let (code, _, err) = self.capture(&args);
+                let err = String::from_utf8_lossy(&err);
+                match code {
+                    0 => ok(stream, 201, &json!({ "Id": name, "Warning": "" })),
+                    _ if err.contains("already exists") => fail(stream, 409, &err),
+                    _ => fail(stream, 400, &err),
+                }
+            }
+            ("DELETE", ["networks", name]) => {
+                let (code, _, err) = self.capture(&["network", "rm", name]);
+                let err = String::from_utf8_lossy(&err);
+                match code {
+                    0 => empty(stream, 204),
+                    _ if err.contains("no network") => fail(stream, 404, &err),
+                    // Still in use: Docker's 403 for the same refusal.
+                    _ => fail(stream, 403, &err),
+                }
+            }
+            ("GET", ["volumes"]) => ok(
+                stream,
+                200,
+                &json!({ "Volumes": self.docker_volumes(), "Warnings": [] }),
+            ),
+            ("GET", ["volumes", name]) => {
+                match self
+                    .docker_volumes()
+                    .into_iter()
+                    .find(|v| v["Name"] == *name)
+                {
+                    Some(v) => ok(stream, 200, &v),
+                    None => fail(stream, 404, &format!("get {name}: no such volume")),
+                }
+            }
+            ("POST", ["volumes", "create"]) => {
+                let spec: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let name = match spec["Name"].as_str().filter(|n| !n.is_empty()) {
+                    Some(n) if !is_name(n) => {
+                        return Some(fail(stream, 400, &format!("not a valid volume name: {n}")));
+                    }
+                    Some(n) => n.to_owned(),
+                    // Unnamed: Docker makes a name up, and so does this.
+                    None => {
+                        let mut b = [0u8; 16];
+                        let got = std::fs::File::open("/dev/urandom")
+                            .and_then(|mut f| f.read_exact(&mut b));
+                        if let Err(e) = got {
+                            return Some(Err(e));
+                        }
+                        b.iter().map(|x| format!("{x:02x}")).collect()
+                    }
+                };
+                // Creating one that exists hands back the one that exists.
+                let find = |s: &Self| s.docker_volumes().into_iter().find(|v| v["Name"] == *name);
+                if let Some(v) = find(self) {
+                    return Some(ok(stream, 201, &v));
+                }
+                let (_, _, err) = self.capture(&["volume", "create", &name]);
+                match find(self) {
+                    Some(v) => ok(stream, 201, &v),
+                    None => fail(stream, 500, &String::from_utf8_lossy(&err)),
+                }
+            }
+            ("DELETE", ["volumes", name]) => {
+                let (code, _, err) = self.capture(&["volume", "rm", name]);
+                let err = String::from_utf8_lossy(&err);
+                match code {
+                    0 => empty(stream, 204),
+                    _ if err.contains("no such volume") => fail(stream, 404, &err),
+                    _ => fail(stream, 409, &err),
                 }
             }
             (method, _) => fail(
@@ -838,6 +941,63 @@ impl Server {
         frame(stream, 1, &out)?;
         frame(stream, 2, &err)?;
         stream.flush()
+    }
+
+    /// The three built-in modes and every network that was created,
+    /// read from where `network create` records them.
+    fn docker_networks(&self) -> Vec<Value> {
+        let shape = |name: &str, driver: &str, ipam: Value| {
+            json!({
+                "Name": name, "Id": name, "Created": rfc3339(0), "Scope": "local",
+                "Driver": driver, "EnableIPv6": false, "Internal": false,
+                "Attachable": false, "Ingress": false, "Containers": {}, "Options": {},
+                "Labels": {}, "IPAM": { "Driver": "default", "Config": ipam },
+            })
+        };
+        let mut out = vec![
+            shape("bridge", "bridge", json!([])),
+            shape("host", "host", json!([])),
+            shape("none", "null", json!([])),
+        ];
+        let mut made = Vec::new();
+        let dir = Store::default_root().join("networks");
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let Some(n) = std::fs::read(e.path())
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            else {
+                continue;
+            };
+            let (Some(name), Some(gw)) = (n["name"].as_str(), n["gateway"].as_str()) else {
+                continue;
+            };
+            let subnet = format!("{gw}/{}", n["prefix"]);
+            made.push(shape(
+                name,
+                "bridge",
+                json!([{ "Subnet": subnet, "Gateway": gw }]),
+            ));
+        }
+        made.sort_by_key(|n| n["Name"].as_str().map(str::to_owned));
+        out.extend(made);
+        out
+    }
+
+    fn docker_volumes(&self) -> Vec<Value> {
+        let dir = Store::default_root().join("volumes");
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            if !e.path().is_dir() {
+                continue;
+            }
+            out.push(json!({
+                "Name": e.file_name().to_string_lossy(), "Driver": "local",
+                "Mountpoint": e.path().display().to_string(), "CreatedAt": rfc3339(0),
+                "Labels": {}, "Options": {}, "Scope": "local",
+            }));
+        }
+        out.sort_by_key(|v| v["Name"].as_str().map(str::to_owned));
+        out
     }
 
     fn docker_images(&self) -> Vec<Value> {
