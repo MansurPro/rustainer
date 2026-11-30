@@ -135,9 +135,26 @@ check "a second container of one name is refused" \
 D rm twice >/dev/null 2>&1
 
 echo
-echo "5. What is not there says so"
+echo "5. Networks and volumes"
+contains "the built-in networks are listed" "$(D network ls --format '{{.Name}}' 2>&1 | tr '\n' ' ')" "bridge host none"
+D network create --subnet 10.89.77.0/24 apinet >/dev/null 2>&1
+contains "docker network create makes one, with the subnet asked for" \
+    "$(D network inspect apinet --format '{{(index .IPAM.Config 0).Subnet}}' 2>&1)" "10.89.77."
+contains "and the engine itself sees it" "$("$B" network ls 2>&1)" "apinet"
+D network rm apinet >/dev/null 2>&1
+check "docker network rm removes it" "$(D network ls --format '{{.Name}}' 2>&1 | grep -c apinet)" "0"
+check "docker volume create names what it made" "$(D volume create apivol 2>&1)" "apivol"
+D run --rm --network none -v apivol:/data "$IMG" sh -c 'echo kept > /data/f' >/dev/null 2>&1
+check "a volume outlives the container that wrote to it" \
+    "$(D run --rm --network none -v apivol:/data "$IMG" cat /data/f 2>&1)" "kept"
+contains "docker volume ls lists it" "$(D volume ls --format '{{.Name}}' 2>&1)" "apivol"
+D volume rm apivol >/dev/null 2>&1
+check "docker volume rm removes it" "$(D volume ls --format '{{.Name}}' 2>&1 | grep -c apivol)" "0"
+
+echo
+echo "6. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
-    "$(D network ls 2>&1)" "not implemented by rustainer"
+    "$(D events --until 1 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \
     "$(D logs nosuch 2>&1)" "No such container"
 contains "a name that is really a flag is refused, not passed on" \
