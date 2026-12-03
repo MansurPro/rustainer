@@ -521,6 +521,7 @@ impl Server {
             "version",
             "info",
             "containers",
+            "commit",
             "build",
             "events",
             "images",
@@ -654,6 +655,76 @@ impl Server {
                 ),
                 None => fail(stream, 404, &format!("No such exec instance: {id}")),
             },
+            ("GET", ["images", "get"]) => {
+                let names: Vec<String> = req
+                    .query
+                    .split('&')
+                    .filter_map(|kv| kv.strip_prefix("names="))
+                    .map(http::percent_decode)
+                    .collect();
+                self.docker_save(stream, &names)
+            }
+            ("GET", ["images", rest @ .., "get"]) if !rest.is_empty() => {
+                self.docker_save(stream, &[rest.join("/")])
+            }
+            ("POST", ["images", "load"]) => {
+                use std::process::Stdio;
+                let mut cmd = std::process::Command::new(&self.exe);
+                if let Some(root) = &self.root_arg {
+                    cmd.arg("--root").arg(root);
+                }
+                let child = cmd
+                    .arg("load")
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn();
+                let done = child.and_then(|mut c| {
+                    if let Some(mut stdin) = c.stdin.take() {
+                        let _ = stdin.write_all(&req.body);
+                    }
+                    c.wait_with_output()
+                });
+                match done {
+                    Ok(o) if o.status.success() => {
+                        let said = String::from_utf8_lossy(&o.stdout);
+                        let body: String = said
+                            .lines()
+                            .map(|l| format!("{}\n", json!({ "stream": format!("{l}\n") })))
+                            .collect();
+                        send(stream, 200, "application/json", body.as_bytes())
+                    }
+                    Ok(o) => fail(stream, 400, &String::from_utf8_lossy(&o.stderr)),
+                    Err(e) => Err(e),
+                }
+            }
+            ("POST", ["commit"]) => {
+                let container = req.param("container").unwrap_or_default();
+                let Some(name) = self.resolve(&container) else {
+                    return Some(fail(
+                        stream,
+                        404,
+                        &format!("No such container: {container}"),
+                    ));
+                };
+                let image = match (req.param("repo"), req.param("tag")) {
+                    (Some(r), Some(t)) if !t.is_empty() => format!("{r}:{t}"),
+                    (Some(r), _) => r,
+                    _ => String::new(),
+                };
+                if !is_name(&image) {
+                    return Some(fail(stream, 400, "a name for the image is required"));
+                }
+                let (code, out, err) = self.capture(&["commit", &name, &image]);
+                match code {
+                    0 => ok(
+                        stream,
+                        201,
+                        &json!({ "Id": String::from_utf8_lossy(&out).trim() }),
+                    ),
+                    _ => fail(stream, 409, &String::from_utf8_lossy(&err)),
+                }
+            }
             ("GET", ["images", "json"]) => ok(stream, 200, &Value::Array(self.docker_images())),
             ("POST", ["images", "create"]) => self.docker_pull(stream, req),
             ("GET", ["images", rest @ .., "json"]) if !rest.is_empty() => {
@@ -1541,6 +1612,43 @@ impl Server {
             },
             "Mounts": mounts_of(note.as_ref()),
         }))
+    }
+
+    /// `docker save`: this engine's `save`, sent as it is written.
+    fn docker_save(&self, stream: &mut TcpStream, names: &[String]) -> std::io::Result<()> {
+        use std::process::Stdio;
+        let store = Store::new(Store::default_root());
+        if let Some(bad) = names
+            .iter()
+            .find(|n| !is_name(n) || store.local(n).is_none())
+        {
+            return fail(stream, 404, &format!("No such image: {bad}"));
+        }
+        if names.is_empty() {
+            return fail(stream, 400, "no image named");
+        }
+        let mut cmd = std::process::Command::new(&self.exe);
+        if let Some(root) = &self.root_arg {
+            cmd.arg("--root").arg(root);
+        }
+        let mut child = cmd
+            .arg("save")
+            .args(names)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\n\
+                 Content-Type: application/x-tar\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )?;
+        if let Some(mut out) = child.stdout.take() {
+            let _ = std::io::copy(&mut out, stream);
+        }
+        let _ = child.wait();
+        stream.flush()
     }
 
     /// `docker cp`, both ways. The client asks what is at a path

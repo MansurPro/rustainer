@@ -287,7 +287,20 @@ fi
 D rm -f box >/dev/null 2>&1
 
 echo
-echo "11. What is not there says so"
+echo "11. commit, save and load"
+D run -d --name box --network none "$IMG" sh -c 'echo made > /made; sleep 300' >/dev/null 2>&1
+sleep 0.5
+contains "docker commit makes an image of a container" "$(D commit box apisnap:1 2>&1)" "sha256:"
+check "which runs, with what the container wrote" "$(D run --rm --network none apisnap:1 cat /made 2>&1)" "made"
+D rm -f box >/dev/null 2>&1
+timeout -s KILL 60 "$DOCKER" save -o "$SCRATCH/api.tar" apisnap:1 >/dev/null 2>&1
+contains "docker save writes an archive of it" "$(tar -tf "$SCRATCH/api.tar" 2>&1)" "index.json"
+D rmi apisnap:1 >/dev/null 2>&1
+contains "docker load brings it back" "$(timeout -s KILL 60 "$DOCKER" load -i "$SCRATCH/api.tar" 2>&1)" "Loaded image"
+check "and it runs again" "$(D run --rm --network none apisnap:1 cat /made 2>&1)" "made"
+
+echo
+echo "12. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D swarm init 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \

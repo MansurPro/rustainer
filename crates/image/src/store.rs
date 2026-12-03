@@ -706,12 +706,25 @@ impl Store {
                 (m, d.digest.clone())
             }
         };
+        self.install(&mut client, &r, manifest, manifest_digest, force)
+    }
 
+    /// Everything after the manifest is known: the config, each layer
+    /// verified and extracted, the tag. Blobs come from the store when
+    /// they are already there, which for `load` is all of them.
+    fn install(
+        &self,
+        client: &mut Client,
+        r: &Reference,
+        manifest: registry::Manifest,
+        manifest_digest: String,
+        force: bool,
+    ) -> Result<Materialised, Error> {
         let image_dir = self.image_dir(&manifest_digest);
         let config_path = image_dir.join("config.json");
 
         // Step 7: the config blob. Its digest is the image ID.
-        let config_bytes = self.blob(&mut client, &r, &manifest.config.digest)?;
+        let config_bytes = self.blob(client, r, &manifest.config.digest)?;
         let config: ImageConfig =
             serde_json::from_slice(&config_bytes).map_err(|source| registry::Error::Parse {
                 what: "the image config".into(),
@@ -765,9 +778,15 @@ impl Store {
 
             // Both digests: the compressed one says these are the bytes we
             // asked for, the uncompressed one says they belong to this image.
-            let bytes = self.blob(&mut client, &r, &layer.digest)?;
-            let gz = flate2::read::GzDecoder::new(&bytes[..]);
-            let mut hashing = registry::HashingReader::new(gz);
+            let bytes = self.blob(client, r, &layer.digest)?;
+            // Gzipped from a registry; a saved archive may hold the tar
+            // as it is. The bytes say which, whatever the label says.
+            let plain: Box<dyn std::io::Read> = if bytes.starts_with(&[0x1f, 0x8b]) {
+                Box::new(flate2::read::GzDecoder::new(&bytes[..]))
+            } else {
+                Box::new(&bytes[..])
+            };
+            let mut hashing = registry::HashingReader::new(plain);
             {
                 let root = extract::SafeRoot::open(&staging)?;
                 extract::apply_layer(
@@ -818,9 +837,189 @@ impl Store {
             let _ = std::fs::write(&manifest_path, bytes);
         }
 
-        self.record_tag(&r, &manifest_digest)?;
+        self.record_tag(r, &manifest_digest)?;
 
         self.materialise(&manifest_digest, &config, layer_dirs, report)
+    }
+
+    /// Write images out as one archive: an OCI image layout, with the
+    /// `manifest.json` Docker's loader also reads beside it. The blobs
+    /// are the ones a push would send, so nothing is recompressed.
+    pub fn save(&self, references: &[String], out: impl Write) -> Result<(), Error> {
+        fn add<W: Write>(tar: &mut tar::Builder<W>, name: &str, bytes: &[u8]) -> Result<(), Error> {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(bytes.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            tar.append_data(&mut h, name, bytes)
+                .map_err(io("writing the archive", name))
+        }
+        let mut tar = tar::Builder::new(out);
+        let mut written = std::collections::BTreeSet::new();
+        let (mut index, mut legacy) = (Vec::new(), Vec::new());
+        for reference in references {
+            let r = Reference::parse(reference).map_err(Error::Reference)?;
+            let none = || Error::NoSuchImage {
+                reference: reference.clone(),
+            };
+            let digest =
+                std::fs::read_to_string(self.tag_path(&r.store_key())).map_err(|_| none())?;
+            let manifest_bytes = std::fs::read(self.image_dir(digest.trim()).join("manifest.json"))
+                .map_err(|_| Error::NoManifest {
+                    reference: reference.clone(),
+                })?;
+            let manifest: registry::Manifest =
+                serde_json::from_slice(&manifest_bytes).map_err(|source| {
+                    registry::Error::Parse {
+                        what: "the stored manifest".into(),
+                        source,
+                    }
+                })?;
+            let in_archive = |d: &str| format!("blobs/sha256/{}", d.trim_start_matches("sha256:"));
+            for d in manifest
+                .layers
+                .iter()
+                .chain(std::iter::once(&manifest.config))
+            {
+                if written.insert(d.digest.clone()) {
+                    let bytes = std::fs::read(self.blob_path(&d.digest)).map_err(|_| {
+                        Error::MissingBlob {
+                            digest: d.digest.clone(),
+                        }
+                    })?;
+                    add(&mut tar, &in_archive(&d.digest), &bytes)?;
+                }
+            }
+            let manifest_digest = sha256_hex(&manifest_bytes);
+            if written.insert(manifest_digest.clone()) {
+                add(&mut tar, &in_archive(&manifest_digest), &manifest_bytes)?;
+            }
+            let media = match manifest.media_type.as_str() {
+                "" => "application/vnd.oci.image.manifest.v1+json",
+                m => m,
+            };
+            index.push(serde_json::json!({
+                "mediaType": media, "digest": manifest_digest, "size": manifest_bytes.len(),
+                "annotations": {
+                    "io.containerd.image.name": r.to_string(),
+                    "org.opencontainers.image.ref.name": r.tag,
+                },
+            }));
+            legacy.push(serde_json::json!({
+                "Config": in_archive(&manifest.config.digest),
+                "RepoTags": [r.to_string()],
+                "Layers": manifest.layers.iter().map(|l| in_archive(&l.digest)).collect::<Vec<_>>(),
+            }));
+        }
+        add(&mut tar, "oci-layout", br#"{"imageLayoutVersion":"1.0.0"}"#)?;
+        let index = serde_json::json!({
+            "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": index,
+        });
+        add(&mut tar, "index.json", index.to_string().as_bytes())?;
+        add(
+            &mut tar,
+            "manifest.json",
+            serde_json::Value::Array(legacy).to_string().as_bytes(),
+        )?;
+        tar.finish().map_err(io("finishing the archive", "archive"))
+    }
+
+    /// Take in the images of an unpacked OCI image layout, as `save`
+    /// writes and as Docker 25 and later do. Every blob is checked
+    /// against its digest before it is believed, exactly as if it had
+    /// come from a registry: an archive is somebody else's bytes too.
+    pub fn load(&self, dir: &Path) -> Result<Vec<String>, Error> {
+        self.prepare()?;
+        let blob = |digest: &str| -> Result<Vec<u8>, Error> {
+            let hex = digest.trim_start_matches("sha256:");
+            // A digest becomes a file name, so it is only ever hex.
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(Error::Reference(format!("{digest:?} is not a digest")));
+            }
+            let path = dir.join("blobs/sha256").join(hex);
+            let bytes = std::fs::read(&path).map_err(|_| Error::MissingBlob {
+                digest: digest.to_owned(),
+            })?;
+            if sha256_hex(&bytes) != format!("sha256:{hex}") {
+                return Err(Error::Reference(format!(
+                    "the archive's blob {digest} is not what its name says it is"
+                )));
+            }
+            Ok(bytes)
+        };
+        let parse = |what: &str, bytes: &[u8]| {
+            serde_json::from_slice::<serde_json::Value>(bytes).map_err(|source| {
+                registry::Error::Parse {
+                    what: what.to_owned(),
+                    source,
+                }
+            })
+        };
+        let index = std::fs::read(dir.join("index.json")).map_err(|_| {
+            Error::Reference(
+                "not an image archive this engine can load: it has no index.json. \
+                 Archives from `rustainer save` and from Docker 25 or later have one."
+                    .into(),
+            )
+        })?;
+        let index = parse("the archive's index", &index)?;
+        let mut loaded = Vec::new();
+        for m in index["manifests"].as_array().into_iter().flatten() {
+            let note = &m["annotations"];
+            let Some(name) = note["io.containerd.image.name"]
+                .as_str()
+                .or(note["org.opencontainers.image.ref.name"].as_str())
+            else {
+                return Err(Error::Reference(
+                    "an image in the archive has no name".into(),
+                ));
+            };
+            let r = Reference::parse(name).map_err(Error::Reference)?;
+            let mut digest = m["digest"].as_str().unwrap_or("").to_owned();
+            let mut bytes = blob(&digest)?;
+            // One level of indirection: an index of platforms, as a
+            // multi-platform image is saved.
+            if parse("a manifest in the archive", &bytes)?["manifests"].is_array() {
+                let idx: registry::Index =
+                    serde_json::from_slice(&bytes).map_err(|source| registry::Error::Parse {
+                        what: "a platform index in the archive".into(),
+                        source,
+                    })?;
+                let arch = self.arch.as_deref().unwrap_or(std::env::consts::ARCH);
+                digest = registry::select_platform(&idx, "linux", arch)?
+                    .digest
+                    .clone();
+                bytes = blob(&digest)?;
+            }
+            let manifest: registry::Manifest =
+                serde_json::from_slice(&bytes).map_err(|source| registry::Error::Parse {
+                    what: "a manifest in the archive".into(),
+                    source,
+                })?;
+            for d in manifest
+                .layers
+                .iter()
+                .chain(std::iter::once(&manifest.config))
+            {
+                // Checked even when the store has this blob already: an
+                // archive that lies about one is refused, not excused
+                // because the truth happened to be here.
+                let bytes = blob(&d.digest)?;
+                let to = self.blob_path(&d.digest);
+                if !to.exists() {
+                    std::fs::write(&to, bytes).map_err(io("writing a blob", &to))?;
+                }
+            }
+            // Never asked for anything: every blob is in the store now.
+            let mut client = Client::for_reading(&r);
+            self.install(&mut client, &r, manifest, digest, false)?;
+            loaded.push(r.to_string());
+        }
+        if loaded.is_empty() {
+            return Err(Error::Reference("the archive holds no images".into()));
+        }
+        Ok(loaded)
     }
 
     fn materialise(

@@ -73,7 +73,8 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
   `build`, `down`.
 - **GPUs and models.** `--gpus all` through CDI or the NVIDIA tools; local
   LLM serving with `rustainer model run`, on the Mac's GPU too.
-- **Everything else you expect.** Volumes, `exec`, `cp`, `pause`, `-it` terminals, restart
+- **Everything else you expect.** Volumes, `exec`, `cp`, `pause`, `commit`, `save`/`load`,
+  `-it` terminals, restart
   policies, healthchecks, logs, an event log, `push`, a local web UI.
 
 ## What it does not do
@@ -85,7 +86,7 @@ keeps the full list of gaps, including the ones measuring found.
 
 ## Tested the hard way
 
-27 stage tests, about 980 assertions, each reading kernel state back from
+28 stage tests, about 1000 assertions, each reading kernel state back from
 **inside** the container rather than trusting what a command printed. Every
 pull request runs all of them on CI, as root and as an unprivileged user.
 
@@ -135,6 +136,7 @@ is easier to reason about once the process model is not also in question.
 | 25 | The Docker Engine API - the real `docker` CLI drives this engine | **Done** |
 | 26 | Docker Compose itself, unmodified, drives this engine | **Done** |
 | 27 | `pause`, and `cp` done from inside the container | **Done** |
+| 28 | `commit`, `save` and `load`, exchanged with Docker | **Done** |
 
 The eleven-stage ladder of `research/pass-2/RND.md` §17 is complete.
 Stages 12 onwards are the additive work §19 held back until the mechanisms
@@ -661,7 +663,9 @@ recreating a service whose configuration changed, `build` and `run`
 `--network-alias`, which is a line in its peers' `/etc/hosts`.
 Everything else is answered with a 501 that names the request, so a
 tool finds out at the call that is missing: BuildKit sessions and
-swarm. `docker stats` reads the container's cgroup counters, a sample
+swarm. `docker commit`, `save` and `load` are this engine's own: an
+archive is an OCI image layout, which Docker 25 and later read and
+write too. `docker stats` reads the container's cgroup counters, a sample
 a second. `docker pause` freezes the container's cgroup, and `docker cp`
 is this engine's `cp`, which reads and writes from inside the
 container's mount namespace, so a symlink the container made cannot

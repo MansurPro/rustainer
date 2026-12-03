@@ -197,6 +197,11 @@ jobs:
       # check which side's file was read and written.
       - name: Stage 27 success test (pause, and cp)
         run: sudo RUSTAINER_BIN="$PWD/target/release/rustainer" bash scripts/stage27-success-test.sh
+      # The runner's own Docker daemon is the other party here: an
+      # archive saved by this engine is loaded and run there, and one
+      # saved there is loaded and run here.
+      - name: Stage 28 success test (commit, save and load)
+        run: sudo RUSTAINER_BIN="$PWD/target/release/rustainer" bash scripts/stage28-success-test.sh
       # In a delegated scope, so the resource stage exercises real limits
       # rather than only the refusal path, and so it never touches the
       # runner's own cgroup.
@@ -236,7 +241,7 @@ jobs:
             echo "::error::unprivileged user namespaces are unavailable on this runner"
             exit 1
           }
-          for s in 1 2 3 4 5 6 7 8 9 10 12 13 14 15 16 17 18 19 20 21 22 23 24 25 27; do
+          for s in 1 2 3 4 5 6 7 8 9 10 12 13 14 15 16 17 18 19 20 21 22 23 24 25 27 28; do
             systemd-run --user --scope -p Delegate=yes -q \
               unshare --user --map-root-user \
               env RUSTAINER_BIN="$PWD/target/release/rustainer" \

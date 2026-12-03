@@ -8,6 +8,8 @@
 //! has the `model` commands and nothing else: see `host_models`.
 
 #[cfg(target_os = "linux")]
+mod archive;
+#[cfg(target_os = "linux")]
 mod build;
 #[cfg(target_os = "linux")]
 mod cdi;
