@@ -69,10 +69,11 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
 - **The Docker API.** `rustainer serve` answers the Docker Engine API, so
   `docker run`, `build`, `exec -it`, `logs`, `network`, `volume` and `events`
   work unchanged against it - and so does Docker's own `docker compose`:
-  `up`, `ps`, `logs`, `exec`, `--scale`, recreate-on-change, `build`, `down`.
+  `up`, `ps`, `logs`, `exec`, `cp`, `pause`, `--scale`, recreate-on-change,
+  `build`, `down`.
 - **GPUs and models.** `--gpus all` through CDI or the NVIDIA tools; local
   LLM serving with `rustainer model run`, on the Mac's GPU too.
-- **Everything else you expect.** Volumes, `exec`, `-it` terminals, restart
+- **Everything else you expect.** Volumes, `exec`, `cp`, `pause`, `-it` terminals, restart
   policies, healthchecks, logs, an event log, `push`, a local web UI.
 
 ## What it does not do
@@ -84,7 +85,7 @@ keeps the full list of gaps, including the ones measuring found.
 
 ## Tested the hard way
 
-26 stage tests, about 950 assertions, each reading kernel state back from
+27 stage tests, about 980 assertions, each reading kernel state back from
 **inside** the container rather than trusting what a command printed. Every
 pull request runs all of them on CI, as root and as an unprivileged user.
 
@@ -133,6 +134,7 @@ is easier to reason about once the process model is not also in question.
 | 24 | A terminal in the page, and the rest of the app | **Done** |
 | 25 | The Docker Engine API - the real `docker` CLI drives this engine | **Done** |
 | 26 | Docker Compose itself, unmodified, drives this engine | **Done** |
+| 27 | `pause`, and `cp` done from inside the container | **Done** |
 
 The eleven-stage ladder of `research/pass-2/RND.md` §17 is complete.
 Stages 12 onwards are the additive work §19 held back until the mechanisms
@@ -658,8 +660,11 @@ recreating a service whose configuration changed, `build` and `run`
 `stop` and `down -v`. A service is reached by its name through
 `--network-alias`, which is a line in its peers' `/etc/hosts`.
 Everything else is answered with a 501 that names the request, so a
-tool finds out at the call that is missing: BuildKit sessions, `cp`,
-`pause` and swarm. `docker events` follows this engine's own event log. `docker build` works through the classic
+tool finds out at the call that is missing: BuildKit sessions and
+swarm. `docker pause` freezes the container's cgroup, and `docker cp`
+is this engine's `cp`, which reads and writes from inside the
+container's mount namespace, so a symlink the container made cannot
+point the copy at a host file. `docker events` follows this engine's own event log. `docker build` works through the classic
 builder's protocol, which this server asks the client for: the context
 arrives as a tar and this engine's own `build` does the work. `docker run -it`, `docker exec -it` and
 `-i` work: the client's connection becomes the container's terminal, or

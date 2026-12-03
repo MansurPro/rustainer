@@ -1694,6 +1694,9 @@ pub fn stop(paths: &Paths, id: &str, grace: std::time::Duration) -> Result<(), E
     if !state::alive(pid, st.init_start_time) {
         return Ok(());
     }
+    // A frozen process does not see a signal until it thaws, and the
+    // grace period would pass with nobody listening.
+    let _ = cgroup::freeze(pid, id, false);
     let rpid = rustix::process::Pid::from_raw(pid).ok_or(Error::DiedBeforeStart)?;
     // What the image asked to be stopped with: nginx finishes its
     // requests on QUIT, PostgreSQL shuts down fast on INT.

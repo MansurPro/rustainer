@@ -76,6 +76,35 @@ pub struct Request {
 /// container has written since it started.
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
+/// Make this process see container `id`'s filesystem as its own: join
+/// its user namespace, if it has one, and then its mount namespace,
+/// which leaves the root and the working directory at the container's
+/// root. Every path opened afterwards is resolved there - a symlink in
+/// the container that points at `/etc` points at the container's, which
+/// is the whole reason to copy files this way and not through
+/// `/proc/<pid>/root` from outside.
+///
+/// For a process with one thread and nothing else to do: there is no
+/// way back out.
+pub fn enter_filesystem(paths: &Paths, id: &str) -> Result<(), Error> {
+    let state = State::load(paths, id)?;
+    let observed = state.observed_status();
+    let init = match (observed, state.init_pid) {
+        (Status::Running, Some(pid)) => pid,
+        _ => {
+            return Err(Error::NotRunning {
+                id: id.to_owned(),
+                status: observed.as_oci(),
+            });
+        }
+    };
+    let ns = Config::load(paths, id)?.to_spec().namespaces;
+    for (name, fd) in open_namespaces(init, [("user", ns.user), ("mnt", ns.mount)])? {
+        sys::setns(&fd, 0).map_err(|source| Error::JoinNamespace { ns: name, source })?;
+    }
+    Ok(())
+}
+
 /// Run `req` inside container `id` and wait for it.
 pub fn exec(paths: &Paths, id: &str, req: &mut Request) -> Result<Exit, Error> {
     if req.argv.is_empty() {

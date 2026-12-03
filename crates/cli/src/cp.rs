@@ -1,0 +1,216 @@
+//! `cp`: files between a running container and the host.
+//!
+//! The container side is always done by a process that has joined the
+//! container's mount namespace (`exec::enter_filesystem`), never by
+//! reaching in through `/proc/<pid>/root`. From outside, a symlink in
+//! the container that points at `/etc` points at the host's `/etc`, and
+//! a copy "into the container" through it writes the host's files -
+//! the bug Docker fixed twice (CVE-2018-15664, CVE-2019-14271). From
+//! inside, there is no host to reach.
+//!
+//! So the container side speaks tar on a pipe: `cp id:path -` writes
+//! one, `cp - id:dir` reads one. A copy to or from a host path is this
+//! command running itself for the container side and doing the host
+//! side here. Those two forms are also all the Docker API's `archive`
+//! endpoints need.
+// ponytail: running containers only. A stopped one has no mount
+// namespace to join; its layers would have to be mounted again to read.
+
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode, Stdio};
+
+use anyhow::{Context, Result, bail};
+use clap::Args;
+use rustainer_core::state::Paths;
+
+#[derive(Args)]
+pub struct CpArgs {
+    /// Print what is at the container path, as JSON, and copy nothing.
+    #[arg(long, hide = true)]
+    stat: bool,
+    /// `container:path`, a host path, or `-` for a tar on standard input.
+    src: String,
+    /// `container:path`, a host path, or `-` for a tar on standard output.
+    #[arg(required_unless_present = "stat")]
+    dst: Option<String>,
+}
+
+/// `web:/etc/hosts` is a container's path; `./a:b` and `/a:b` are files.
+fn in_container(s: &str) -> Option<(&str, &str)> {
+    let (id, path) = s.split_once(':')?;
+    (!id.is_empty() && !id.contains('/') && !id.starts_with('.')).then_some((id, path))
+}
+
+/// The last name in a path, or `.` for the root.
+fn top_name(path: &Path) -> String {
+    path.file_name()
+        .map_or_else(|| ".".into(), |n| n.to_string_lossy().into_owned())
+}
+
+pub fn cmd_cp(paths: &Paths, root: Option<&Path>, a: CpArgs) -> Result<ExitCode> {
+    let enter = |id: &str| {
+        rustainer_core::exec::enter_filesystem(paths, id).with_context(|| format!("entering {id}"))
+    };
+    if a.stat {
+        let (id, path) = in_container(&a.src).context("--stat takes container:path")?;
+        enter(id)?;
+        let p = Path::new("/").join(path);
+        let m = std::fs::symlink_metadata(&p)
+            .with_context(|| format!("no such file or directory in {id}: {path}"))?;
+        let link = std::fs::read_link(&p)
+            .map(|l| l.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        println!(
+            "{}",
+            serde_json::json!({
+                "name": top_name(&p), "size": m.size(), "mode": m.mode(),
+                "mtime": m.mtime(), "linkTarget": link,
+                // Following a symlink, which from in here leads only
+                // to somewhere else in the container.
+                "dir": p.is_dir(),
+            })
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    let dst = a.dst.unwrap_or_default();
+    match (in_container(&a.src), in_container(&dst)) {
+        (Some(_), Some(_)) => {
+            bail!("copying between two containers is not supported; copy through the host")
+        }
+        (None, None) => bail!("one side must be container:path"),
+        (Some((id, path)), None) if dst == "-" => {
+            enter(id)?;
+            let p = Path::new("/").join(path);
+            pack(&p, &top_name(&p), std::io::stdout().lock())
+                .with_context(|| format!("reading {path} in {id}"))?;
+        }
+        (None, Some((id, path))) if a.src == "-" => {
+            enter(id)?;
+            let dir = Path::new("/").join(path);
+            if !dir.is_dir() {
+                bail!("{path} is not a directory in {id}");
+            }
+            let mut ar = tar::Archive::new(std::io::stdin().lock());
+            ar.set_preserve_permissions(true);
+            ar.unpack(&dir)
+                .with_context(|| format!("writing to {path} in {id}"))?;
+        }
+        (Some((id, path)), None) => to_host(root, id, path, Path::new(&dst))?,
+        (None, Some((id, path))) => from_host(root, Path::new(&a.src), id, path)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A tar of `path`, under the name `name`. Symlinks go in as symlinks.
+fn pack(path: &Path, name: &str, out: impl std::io::Write) -> Result<()> {
+    let mut b = tar::Builder::new(out);
+    b.follow_symlinks(false);
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        b.append_dir_all(name, path)?;
+    } else {
+        b.append_path_with_name(path, name)?;
+    }
+    b.finish()?;
+    Ok(())
+}
+
+/// This command again, for the side that happens inside the container.
+fn me(root: Option<&Path>) -> Result<Command> {
+    // Not `current_exe`: this may be running from a sealed copy of
+    // itself in memory, which has no path to start again from.
+    let mut c = Command::new("/proc/self/exe");
+    if let Some(r) = root {
+        c.arg("--root").arg(r);
+    }
+    c.arg("cp");
+    Ok(c)
+}
+
+fn to_host(root: Option<&Path>, id: &str, path: &str, dst: &Path) -> Result<()> {
+    let top = top_name(Path::new(path));
+    // Into a directory that exists, under its own name; otherwise as
+    // the name given. `cp`'s rule, and Docker's.
+    let (base, last) = if dst.is_dir() {
+        (dst.to_path_buf(), dst.join(&top))
+    } else {
+        let parent = dst.parent().filter(|p| !p.as_os_str().is_empty());
+        (
+            parent.unwrap_or(Path::new(".")).to_path_buf(),
+            dst.to_path_buf(),
+        )
+    };
+    if top == "." || std::fs::symlink_metadata(&last).is_ok_and(|m| m.is_dir()) {
+        bail!(
+            "{} is in the way; copy to a name that does not exist yet",
+            last.display()
+        );
+    }
+    // Unpacked beside where it is going and then renamed, so the
+    // archive's own names never meet the names already there.
+    let tmp = base.join(format!(".rustainer-cp-{}", std::process::id()));
+    std::fs::create_dir(&tmp).with_context(|| format!("writing in {}", base.display()))?;
+    let done = (|| {
+        let mut child = me(root)?
+            .args([&format!("{id}:{path}"), "-"])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let unpacked = tar::Archive::new(child.stdout.take().context("no pipe")?).unpack(&tmp);
+        if !child.wait()?.success() {
+            bail!("could not read {path} in {id}");
+        }
+        unpacked?;
+        std::fs::rename(tmp.join(&top), &last)
+            .with_context(|| format!("putting it at {}", last.display()))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    done
+}
+
+fn from_host(root: Option<&Path>, src: &Path, id: &str, path: &str) -> Result<()> {
+    let src: PathBuf = src
+        .canonicalize()
+        .with_context(|| format!("no such file or directory: {}", src.display()))?;
+    let stat = me(root)?
+        .args(["--stat", &format!("{id}:{path}")])
+        .stderr(Stdio::null())
+        .output()?;
+    let is_dir = serde_json::from_slice::<serde_json::Value>(&stat.stdout)
+        .ok()
+        .is_some_and(|v| v["dir"] == true);
+    let target = Path::new("/").join(path);
+    let (dir, top) = if is_dir {
+        (target.clone(), top_name(&src))
+    } else {
+        (
+            target.parent().unwrap_or(Path::new("/")).to_path_buf(),
+            top_name(&target),
+        )
+    };
+    let mut child = me(root)?
+        .args(["-", &format!("{id}:{}", dir.display())])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    let packed = pack(&src, &top, child.stdin.take().context("no pipe")?);
+    if !child.wait()?.success() {
+        bail!("could not write to {path} in {id}");
+    }
+    packed.with_context(|| format!("reading {}", src.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_container_path_is_told_from_a_file_with_a_colon_in_it() {
+        assert_eq!(in_container("web:/etc/hosts"), Some(("web", "/etc/hosts")));
+        assert_eq!(in_container("web:"), Some(("web", "")));
+        assert_eq!(in_container("./a:b"), None);
+        assert_eq!(in_container("/tmp/a:b"), None);
+        assert_eq!(in_container("plain"), None);
+        assert_eq!(in_container("-"), None);
+        assert_eq!(top_name(Path::new("/")), ".");
+        assert_eq!(top_name(Path::new("/etc/hosts")), "hosts");
+    }
+}
