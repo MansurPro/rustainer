@@ -389,6 +389,11 @@ struct RunArgs {
     #[arg(long = "add-host")]
     add_host: Vec<String>,
 
+    /// Another name the other containers on its network can reach it
+    /// by: `--network-alias db`. Repeatable.
+    #[arg(long = "network-alias", value_name = "NAME")]
+    network_alias: Vec<String>,
+
     /// Use this address instead of allocating one. Only with
     /// `--network bridge`; the caller is responsible for it being free.
     #[arg(long)]
@@ -642,6 +647,7 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
             let _ = cmd_run(
                 paths,
                 RunArgs {
+                    network_alias: Vec::new(),
                     detach: true,
                     name: Some(id.clone()),
                     network: "bridge".into(),
@@ -719,6 +725,7 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
             let _ = cmd_run(
                 paths,
                 RunArgs {
+                    network_alias: Vec::new(),
                     detach: true,
                     privileged: true,
                     name: Some(KUBE.into()),
@@ -1996,6 +2003,19 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         volumes,
         stack: args.stack_name.clone(),
         service: args.service_name.clone(),
+        aliases: {
+            // A name others will look up, so only what a hosts file can
+            // hold on one line.
+            if let Some(bad) = args.network_alias.iter().find(|a| {
+                a.is_empty()
+                    || !a
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+            }) {
+                bail!("--network-alias: {bad:?} is not a host name");
+            }
+            args.network_alias.clone()
+        },
         peers: args
             .add_host
             .iter()
@@ -2731,6 +2751,15 @@ fn cmd_network(paths: &Paths, cmd: NetworkCmd) -> Result<ExitCode> {
                 bail!("no network {name:?}");
             }
             std::fs::remove_file(&path)?;
+            // Its bridge goes with it. Left behind, it keeps the subnet's
+            // route, and the next network given that subnet has an
+            // address on it that nothing can reach. Best effort: there
+            // is none if no container was ever started on it, and
+            // without root there never was one.
+            if let Ok(nl) = rustainer_core::net::Netlink::open() {
+                let bridge = rustainer_core::net::Network::bridge_for(&name);
+                let _ = nl.request(&rustainer_core::net::delete_link(&bridge));
+            }
             rustainer_core::events::record(paths, "network-remove", &name, serde_json::json!({}));
             println!("{name}");
         }
@@ -3608,6 +3637,7 @@ fn stack_run(paths: &Paths, st: &stack::Stack, args: &StackRunArgs) -> Result<Ex
         command.extend(args.command.iter().cloned());
     }
     let run = RunArgs {
+        network_alias: Vec::new(),
         name: Some(id.clone()),
         detach: false,
         network: shared_with(st, svc.network.as_ref()).unwrap_or_else(|| "bridge".into()),
@@ -3857,6 +3887,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
             let mut command: Vec<OsString> = vec![image.into()];
             command.extend(svc.command.iter().map(OsString::from));
             let args = RunArgs {
+                network_alias: Vec::new(),
                 rootfs: None,
                 pull: false,
                 detach: true,
@@ -5995,6 +6026,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 // the engine's normal isolation - a build step is not
                 // entitled to more than a container is.
                 let run = RunArgs {
+                    network_alias: Vec::new(),
                     name: Some(step_id.clone()),
                     layer: built.layers.clone(),
                     network: network.clone(),

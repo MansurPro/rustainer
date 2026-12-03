@@ -283,6 +283,11 @@ pub struct Config {
     /// story.
     #[serde(default)]
     pub peers: Vec<(String, String)>,
+    /// Other names its network knows it by (`--network-alias`): written
+    /// into every peer's `/etc/hosts` beside its id. Two containers with
+    /// one alias are two lines, and a resolver takes the first.
+    #[serde(default)]
+    pub aliases: Vec<String>,
     /// Run in a user namespace of our own, mapping our effective ids to
     /// root inside it (stage 11).
     ///
@@ -1557,7 +1562,7 @@ fn plumb(pid: i32, n: &net::Network) -> Result<(), Error> {
 /// its answer. In exchange, `cat /etc/hosts` is the whole debugging
 /// story.
 pub fn refresh_network_hosts(paths: &Paths, network: &str) {
-    let mut members: Vec<(String, String, String)> = Vec::new();
+    let mut members: Vec<(String, Vec<String>, String)> = Vec::new();
     for id in paths.list().unwrap_or_default() {
         let Ok(cfg) = Config::load(paths, &id) else {
             continue;
@@ -1580,7 +1585,16 @@ pub fn refresh_network_hosts(paths: &Paths, network: &str) {
             continue;
         }
         if let Some(ip) = &cfg.ip {
-            members.push((id.clone(), cfg.hostname.clone(), ip.clone()));
+            // Every name it answers to: the container id, which is what
+            // `ps` shows; the hostname, which is what a config file
+            // inside the container is likely to name; and its aliases.
+            let mut names = vec![id.clone()];
+            for n in std::iter::once(&cfg.hostname).chain(&cfg.aliases) {
+                if !names.contains(n) {
+                    names.push(n.clone());
+                }
+            }
+            members.push((id.clone(), names, ip.clone()));
         }
     }
 
@@ -1593,16 +1607,12 @@ pub fn refresh_network_hosts(paths: &Paths, network: &str) {
         if let Some(ip) = &cfg.ip {
             body.push_str(&format!("{ip}\t{}\n", cfg.hostname));
         }
-        for (peer_id, peer_host, peer_ip) in &members {
+        for (peer_id, names, peer_ip) in &members {
             if peer_id == id {
                 continue;
             }
-            // Both spellings: the container id, which is what `ps`
-            // shows, and the hostname, which is what a config file
-            // inside the container is likely to name.
-            body.push_str(&format!("{peer_ip}\t{peer_id}\n"));
-            if peer_host != peer_id {
-                body.push_str(&format!("{peer_ip}\t{peer_host}\n"));
+            for name in names {
+                body.push_str(&format!("{peer_ip}\t{name}\n"));
             }
         }
         // A stack's own peer list still applies, and is kept.
@@ -1797,6 +1807,7 @@ mod tests {
             stdin_open: false,
             volumes: Vec::new(),
             peers: Vec::new(),
+            aliases: Vec::new(),
             stack: None,
             service: None,
             rootfs: None,

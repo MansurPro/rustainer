@@ -27,6 +27,7 @@ const NLM_F_CREATE: u16 = 0x400;
 const NLMSG_ERROR: u16 = 2;
 
 const RTM_NEWLINK: u16 = 16;
+const RTM_DELLINK: u16 = 17;
 const RTM_NEWADDR: u16 = 20;
 const RTM_NEWROUTE: u16 = 24;
 
@@ -226,6 +227,14 @@ pub fn create_veth(host: &str, peer: &str, peer_netns: &OwnedFd) -> Vec<u8> {
     m.end_nest(vp);
     m.end_nest(id);
     m.end_nest(li);
+    m.finish()
+}
+
+/// `ip link del <name>`.
+pub fn delete_link(name: &str) -> Vec<u8> {
+    let mut m = Msg::new(RTM_DELLINK, 0);
+    m.raw(&ifinfomsg(0, 0, 0));
+    m.attr(IFLA_IFNAME, cname(name).as_bytes());
     m.finish()
 }
 

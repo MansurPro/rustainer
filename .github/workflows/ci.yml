@@ -185,6 +185,13 @@ jobs:
       # Docker daemon is involved in what it then does.
       - name: Stage 25 success test (the docker CLI, talking to this engine)
         run: sudo RUSTAINER_BIN="$PWD/target/release/rustainer" bash scripts/stage25-success-test.sh
+      # Docker's own Compose plugin, unmodified, against this engine: the
+      # client that finds its containers by label and recreates them by
+      # rename. Root only, because a project's network is a bridge.
+      - name: Stage 26 success test (docker compose, driving this engine)
+        run: |
+          docker compose version
+          sudo RUSTAINER_BIN="$PWD/target/release/rustainer" bash scripts/stage26-success-test.sh
       # In a delegated scope, so the resource stage exercises real limits
       # rather than only the refusal path, and so it never touches the
       # runner's own cgroup.
