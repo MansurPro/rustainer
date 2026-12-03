@@ -236,6 +236,20 @@ EOF
     check "and is not in the image" \
         "$(D run --rm --network none bksecret:1 sh -c 'cat /run/secrets/token 2>/dev/null | grep -c kept' 2>/dev/null)" "0"
     check "nor left on this server" "$(ls "${TMPDIR:-/tmp}" | grep -c rustainer-buildkit)" "0"
+    if command -v python3 >/dev/null 2>&1; then
+        # Something for SSH_AUTH_SOCK to name: a socket, as an agent's is.
+        python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SCRATCH/agent.sock"
+        cat > "$SCRATCH/ctx/Dockerfile" <<EOF
+FROM $IMG
+RUN --mount=type=ssh sh -c 'if [ -S "\${SSH_AUTH_SOCK:-/none}" ]; then echo agent; else echo none; fi > /agent'
+EOF
+        SSH_AUTH_SOCK="$SCRATCH/agent.sock" timeout -s KILL 120 "$DOCKER" build --network none --ssh default -t bkssh:1 "$SCRATCH/ctx" >/dev/null 2>&1
+        check "docker build --ssh lends the step an agent" "$(D run --rm --network none bkssh:1 cat /agent 2>&1)" "agent"
+        timeout -s KILL 120 "$DOCKER" build --network none --no-cache -t bkssh:2 "$SCRATCH/ctx" >/dev/null 2>&1
+        check "and without it the step has none" "$(D run --rm --network none bkssh:2 cat /agent 2>&1)" "none"
+    else
+        skip "SSH agent assertions: no python3 to make a socket with"
+    fi
     printf 'FROM %s\nRUN echo about-to-fail && exit 9\n' "$IMG" > "$SCRATCH/ctx/Dockerfile"
     BAD=$(timeout -s KILL 120 "$DOCKER" build --network none -t bkbroken:1 "$SCRATCH/ctx" 2>&1); RC=$?
     check "a build that fails is a docker build that fails" "$([ "$RC" -ne 0 ] && echo failed)" "failed"

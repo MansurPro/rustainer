@@ -411,7 +411,36 @@ pub struct Stream {
     pub received: Headers,
 }
 
+/// The sending half of a stream, for a second thread: one that
+/// writes while the stream's own thread reads.
+pub struct Sending {
+    id: u32,
+    shared: Arc<Shared>,
+}
+
+impl Sending {
+    pub fn message(&self, message: &[u8]) -> io::Result<()> {
+        let mut framed = Vec::with_capacity(5 + message.len());
+        framed.push(0);
+        framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        framed.extend_from_slice(message);
+        self.shared.data(self.id, &framed, false)
+    }
+
+    pub fn close(&self) -> io::Result<()> {
+        self.shared.data(self.id, &[], true)
+    }
+}
+
 impl Stream {
+    /// A handle another thread can send this stream's messages with.
+    pub fn sending(&self) -> Sending {
+        Sending {
+            id: self.id,
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     pub fn send_headers(&mut self, headers: &[(&str, &str)], end: bool) -> io::Result<()> {
         let flags = END_HEADERS | if end { END_STREAM } else { 0 };
         self.sent_end |= end;
