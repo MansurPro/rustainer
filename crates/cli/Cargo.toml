@@ -1,6 +1,6 @@
 [package]
 name = "rustainer"
-version = "0.1.0"
+version = "0.2.0"
 description = "A container engine written in Rust from first principles."
 edition.workspace = true
 rust-version.workspace = true
