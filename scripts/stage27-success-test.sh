@@ -70,7 +70,9 @@ esac
 SERVE_PID=
 echo
 echo "1. Pause"
-"$B" run -d --name tick --network none "$IMG" sh -c 'i=0; while true; do i=$((i+1)); echo $i > /count; sleep 0.1; done' >/dev/null 2>&1
+# The counter is replaced by a rename, so a reader never finds it
+# between being emptied and being written.
+"$B" run -d --name tick --network none "$IMG" sh -c 'i=0; while true; do i=$((i+1)); echo $i > /count.new; mv /count.new /count; sleep 0.1; done' >/dev/null 2>&1
 sleep 1
 PAUSE_OUT=$("$B" pause tick 2>&1); PAUSE_RC=$?
 if [ "$PAUSE_RC" -ne 0 ] && echo "$PAUSE_OUT" | grep -q "no cgroup of its own"; then
