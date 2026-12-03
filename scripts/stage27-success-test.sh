@@ -140,9 +140,30 @@ echo "overwritten" > "$SCRATCH/src/secret"
 check "writing through one writes the container's file" \
     "$("$B" exec box cat "$SCRATCH/victim/secret" 2>&1)" "overwritten"
 check "and the host's file of that name is untouched" "$(cat "$SCRATCH/victim/secret")" "host secret"
+
+echo
+echo "5. A container that is not running, and export"
+"$B" export box 2>/dev/null | tar -t > "$SCRATCH/export-running.txt" 2>/dev/null
+contains "export writes the whole filesystem: what the image had" "$(cat "$SCRATCH/export-running.txt")" "bin/busybox"
+contains "and what the container wrote" "$(cat "$SCRATCH/export-running.txt")" "data/sub/b"
+check "but nothing of what is mounted over it" "$(grep -c 'proc/self\|proc/1/' "$SCRATCH/export-running.txt")" "0"
 "$B" stop -t 1 box >/dev/null 2>&1
-DESC="a stopped container is refused, and says so"; refused "$B" cp box:/data/a "$OUT/late"
-contains "in words" "$("$B" cp box:/data/a "$OUT/late" 2>&1)" "not running"
+"$B" cp box:/data/sub/b "$OUT/from-stopped" >/dev/null 2>&1
+check "a stopped container's files can still be copied out" "$(cat "$OUT/from-stopped" 2>&1)" "two"
+# /trap/dir points at a path that exists on the host and held a file
+# only in the container's /tmp, which went with the container's
+# processes. So the honest outcomes are "nothing" or the container's
+# file - never the host's.
+"$B" cp box:/trap/dir/secret "$OUT/stopped-through" >/dev/null 2>&1
+check "a symlink in a stopped container still does not lead to the host" \
+    "$(cat "$OUT/stopped-through" 2>/dev/null | grep -c 'host secret')" "0"
+"$B" cp box:/data/link "$OUT/stopped-link" >/dev/null 2>&1
+check "and a symlink copied out is the symlink" "$(readlink "$OUT/stopped-link" 2>&1)" "a"
+DESC="copying into one is refused"; refused "$B" cp "$SCRATCH/src/f" box:/tmp/late
+contains "and says to start it" "$("$B" cp "$SCRATCH/src/f" box:/tmp/late 2>&1)" "not running"
+"$B" export box 2>/dev/null | "$B" import -c 'CMD ["cat", "/data/a"]' - exported:1 >/dev/null 2>&1
+check "an export imports as an image that has the container's files" \
+    "$(timeout 60 "$B" run --rm --network none exported:1 2>/dev/null)" "one"
 "$B" rm --force box >/dev/null 2>&1
 
 echo

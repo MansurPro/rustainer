@@ -370,7 +370,7 @@ pub fn sources(context: &Path, source: &str) -> Result<Vec<PathBuf>> {
 /// directories that merge there, top first, or the one file that wins.
 /// Empty when nothing is there, which includes "deleted by a layer
 /// above".
-fn visible(layers: &[PathBuf], rel: &Path) -> Vec<PathBuf> {
+pub fn visible(layers: &[PathBuf], rel: &Path) -> Vec<PathBuf> {
     let parts: Vec<_> = rel.components().collect();
     let mut out: Vec<PathBuf> = Vec::new();
     'layers: for layer in layers.iter().rev() {
@@ -416,7 +416,7 @@ fn visible(layers: &[PathBuf], rel: &Path) -> Vec<PathBuf> {
 /// have it. Done by hand because letting the kernel follow one would
 /// resolve an absolute link against the host's root, and copy the
 /// host's file into the image.
-fn follow(layers: &[PathBuf], rel: &Path) -> PathBuf {
+pub fn follow(layers: &[PathBuf], rel: &Path) -> PathBuf {
     let names = |p: &Path| -> Vec<std::ffi::OsString> {
         p.components()
             .rev()

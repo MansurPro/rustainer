@@ -193,6 +193,8 @@ enum Command {
     /// `cp web:/etc/hosts .` and `cp ./site web:/srv`. With `-` for the
     /// host side it is a tar archive on standard output or input.
     Cp(cp::CpArgs),
+    /// Write a container's whole filesystem out as a tar archive.
+    Export(cp::ExportArgs),
     /// Serve the local web UI and HTTP API.
     Serve(ServeArgs),
     /// Start, stop and inspect a stack of containers described in a file.
@@ -1504,6 +1506,7 @@ fn real_main() -> Result<ExitCode> {
         Command::Pause { id } => cmd_pause(&paths, &id, true),
         Command::Unpause { id } => cmd_pause(&paths, &id, false),
         Command::Cp(a) => cp::cmd_cp(&paths, cli_root.as_deref(), a),
+        Command::Export(a) => cp::cmd_export(&paths, a),
         Command::Stack(a) => cmd_stack(&paths, a),
         Command::Supervise { id } => cmd_supervise(&paths, &id),
         Command::Forward { fd, to } => cmd_forward(fd, &to),

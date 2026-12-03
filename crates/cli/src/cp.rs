@@ -13,8 +13,14 @@
 //! command running itself for the container side and doing the host
 //! side here. Those two forms are also all the Docker API's `archive`
 //! endpoints need.
-// ponytail: running containers only. A stopped one has no mount
-// namespace to join; its layers would have to be mounted again to read.
+//!
+//! A container that is not running has no namespace to join. Reading
+//! from one is done over its layers in user space, the way a build's
+//! `COPY --from` reads an image: symlinks are followed by hand, inside
+//! the layers, and never by the kernel.
+// ponytail: nothing is copied INTO a container that is not running.
+// That is a write to its upper layer through paths its lower layers
+// may redirect; start the container, or mount it, when it is wanted.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -48,19 +54,112 @@ fn top_name(path: &Path) -> String {
         .map_or_else(|| ".".into(), |n| n.to_string_lossy().into_owned())
 }
 
+/// Everything a container's filesystem is made of, bottom first: its
+/// image's layers and then what it has written.
+fn layers_of(paths: &Paths, id: &str) -> Result<Vec<PathBuf>> {
+    let cfg = rustainer_core::supervise::Config::load(paths, id)
+        .with_context(|| format!("no such container: {id}"))?;
+    if cfg.layers.is_empty() {
+        bail!("{id} runs on a directory, not on an image; its files are where you put them");
+    }
+    let mut layers: Vec<PathBuf> = cfg.layers.iter().map(PathBuf::from).collect();
+    let upper = cfg
+        .overlay_dir
+        .as_ref()
+        .map_or_else(|| paths.dir(id), PathBuf::from)
+        .join("upper");
+    if upper.is_dir() {
+        layers.push(upper);
+    }
+    Ok(layers)
+}
+
+fn running(paths: &Paths, id: &str) -> bool {
+    rustainer_core::state::State::load(paths, id)
+        .is_ok_and(|s| s.observed_status() == rustainer_core::state::Status::Running)
+}
+
+/// A scratch directory in the store's tree, removed when dropped.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(what: &str) -> Result<Self> {
+        let dir = rustainer_image::Store::default_root()
+            .join("build")
+            .join(format!("{what}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[derive(Args)]
+pub struct ExportArgs {
+    /// Write to this file instead of standard output.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    container: String,
+}
+
+/// `export`: a container's whole filesystem as one tar - its image's
+/// layers and what it wrote, merged, with nothing of what is mounted
+/// over them. Running or not.
+pub fn cmd_export(paths: &Paths, a: ExportArgs) -> Result<ExitCode> {
+    use std::io::IsTerminal;
+    let layers = layers_of(paths, &a.container)?;
+    let out: Box<dyn std::io::Write> = match &a.output {
+        Some(p) => Box::new(std::io::BufWriter::new(
+            std::fs::File::create(p).with_context(|| format!("creating {}", p.display()))?,
+        )),
+        None if std::io::stdout().is_terminal() => {
+            bail!("refusing to write an archive to a terminal; use -o FILE or redirect")
+        }
+        None => Box::new(std::io::stdout().lock()),
+    };
+    let scratch = Scratch::new("export")?;
+    let tree = scratch.0.join("rootfs");
+    crate::build::copy_merged(&layers, Path::new(""), &tree)
+        .with_context(|| format!("reading the filesystem of {}", a.container))?;
+    let mut b = tar::Builder::new(out);
+    b.follow_symlinks(false);
+    b.append_dir_all(".", &tree)?;
+    b.finish()?;
+    Ok(ExitCode::SUCCESS)
+}
+
 pub fn cmd_cp(paths: &Paths, root: Option<&Path>, a: CpArgs) -> Result<ExitCode> {
     let enter = |id: &str| {
         rustainer_core::exec::enter_filesystem(paths, id).with_context(|| format!("entering {id}"))
     };
     if a.stat {
         let (id, path) = in_container(&a.src).context("--stat takes container:path")?;
-        enter(id)?;
-        let p = Path::new("/").join(path);
-        let m = std::fs::symlink_metadata(&p)
-            .with_context(|| format!("no such file or directory in {id}: {path}"))?;
+        let missing = || format!("no such file or directory in {id}: {path}");
+        // Asked before entering: afterwards the state directory is
+        // somewhere this process can no longer see.
+        let live = running(paths, id);
+        let p = if live {
+            enter(id)?;
+            Path::new("/").join(path)
+        } else {
+            // Its layers, read from outside; the name stays the one asked for.
+            let layers = layers_of(paths, id)?;
+            let rel = crate::build::follow(&layers, Path::new(path.trim_start_matches('/')));
+            crate::build::visible(&layers, &rel)
+                .into_iter()
+                .next()
+                .with_context(missing)?
+        };
+        let m = std::fs::symlink_metadata(&p).with_context(missing)?;
         let link = std::fs::read_link(&p)
             .map(|l| l.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let p = Path::new("/").join(path);
         println!(
             "{}",
             serde_json::json!({
@@ -68,7 +167,7 @@ pub fn cmd_cp(paths: &Paths, root: Option<&Path>, a: CpArgs) -> Result<ExitCode>
                 "mtime": m.mtime(), "linkTarget": link,
                 // Following a symlink, which from in here leads only
                 // to somewhere else in the container.
-                "dir": p.is_dir(),
+                "dir": m.is_dir() || (live && p.is_dir()),
             })
         );
         return Ok(ExitCode::SUCCESS);
@@ -79,11 +178,27 @@ pub fn cmd_cp(paths: &Paths, root: Option<&Path>, a: CpArgs) -> Result<ExitCode>
             bail!("copying between two containers is not supported; copy through the host")
         }
         (None, None) => bail!("one side must be container:path"),
+        (Some((id, path)), None) if dst == "-" && !running(paths, id) => {
+            let layers = layers_of(paths, id)?;
+            let rel = crate::build::follow(&layers, Path::new(path.trim_start_matches('/')));
+            let top = top_name(&Path::new("/").join(path));
+            let scratch = Scratch::new("cp")?;
+            let copy = scratch.0.join("it");
+            crate::build::copy_merged(&layers, &rel, &copy)
+                .with_context(|| format!("no such file or directory in {id}: {path}"))?;
+            pack(&copy, &top, std::io::stdout().lock())?;
+        }
         (Some((id, path)), None) if dst == "-" => {
             enter(id)?;
             let p = Path::new("/").join(path);
             pack(&p, &top_name(&p), std::io::stdout().lock())
                 .with_context(|| format!("reading {path} in {id}"))?;
+        }
+        (None, Some((id, _))) if !running(paths, id) => {
+            bail!(
+                "{id} is not running, and files are only copied into a running container; \
+                 start it first"
+            )
         }
         (None, Some((id, path))) if a.src == "-" => {
             enter(id)?;
