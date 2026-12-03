@@ -97,6 +97,9 @@ export DOCKER_HOST="tcp://127.0.0.1:$PORT"
 D() { timeout -s KILL 60 "$DOCKER" "$@"; }
 
 COMPOSE() { (cd "$SCRATCH/proj" && timeout -s KILL 120 "$DOCKER" compose "$@"); }
+# What Compose reports, with runs of spaces made one: versions differ in
+# how they line their progress up, and not in what they say.
+SAID() { COMPOSE "$@" 2>&1 | tr -s ' '; }
 if ! "$DOCKER" compose version >/dev/null 2>&1; then
     echo "  SKIP  this docker CLI has no compose plugin"
     echo
@@ -139,9 +142,9 @@ printf 'FROM %s\nRUN echo "built by compose" > /built\n' "$IMG" > "$SCRATCH/proj
 
 echo
 echo "1. Up"
-UP=$(COMPOSE up -d 2>&1); RC=$?
-check "docker compose up -d succeeds" "$RC" "0"
-contains "and says it started the service" "$UP" "Container proj-web-1  Started"
+UP=$(SAID up -d)
+check "docker compose up -d brings up a container for each service" "$(COMPOSE ps -q 2>/dev/null | wc -l | tr -d ' ')" "2"
+contains "and says it started the service" "$UP" "Container proj-web-1 Started"
 check "docker compose ps lists both services, running" \
     "$(COMPOSE ps --format '{{.Service}} {{.State}}' 2>&1 | sort | tr '\n' ' ')" "db running web running "
 contains "the engine itself sees them" "$("$B" ps 2>&1)" "proj-web-1"
@@ -165,8 +168,8 @@ check "a label from the file is on the container" \
 
 echo
 echo "3. Converging on what the file says"
-AGAIN=$(COMPOSE up -d 2>&1)
-contains "up again with nothing changed leaves the containers alone" "$AGAIN" "proj-db-1  Running"
+AGAIN=$(SAID up -d)
+contains "up again with nothing changed leaves the containers alone" "$AGAIN" "proj-db-1 Running"
 check "and recreates none" "$(echo "$AGAIN" | grep -c Recreate)" "0"
 COMPOSE up -d --scale db=2 >/dev/null 2>&1
 check "--scale adds a second container of the service" \
@@ -175,11 +178,11 @@ COMPOSE up -d >/dev/null 2>&1
 check "and up without it takes the extra one away" \
     "$(COMPOSE ps --format '{{.Name}}' 2>&1 | sort | tr '\n' ' ')" "proj-db-1 proj-web-1 "
 write_project changed
-CHANGED=$(COMPOSE up -d 2>&1)
-contains "a changed service is recreated" "$CHANGED" "proj-web-1  Recreated"
+CHANGED=$(SAID up -d)
+contains "a changed service is recreated" "$CHANGED" "proj-web-1 Recreated"
 check "under its own name, with the new configuration" \
     "$(COMPOSE exec -T web sh -c 'echo "$GREETING"' 2>&1)" "changed"
-contains "and the unchanged one is not" "$CHANGED" "proj-db-1  Running"
+contains "and the unchanged one is not" "$CHANGED" "proj-db-1 Running"
 
 echo
 echo "4. Building"
