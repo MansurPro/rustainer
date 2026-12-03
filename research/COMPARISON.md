@@ -480,11 +480,10 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   process that copies bytes, which costs a hop and cannot preserve the client
   address.
 - **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
-- **`diff`.** `load` reads OCI image layouts (`rustainer save`, Docker
-  25 and later) and Docker's older archive format. `commit --change`
-  and `import --change` take CMD, ENTRYPOINT, ENV, WORKDIR, USER, LABEL
-  and STOPSIGNAL. `cp` reads from a stopped container but writes only
-  into a running one. `top` is answered through the Docker API only.
+- **A few corners.** `commit --change` and `import --change` take
+  CMD, ENTRYPOINT, ENV, WORKDIR, USER, LABEL and STOPSIGNAL only. `cp`
+  reads from a stopped container but writes only into a running one. A
+  started container cannot be renamed.
   `pause` works only where the container has a cgroup of its own, which
   an unprivileged user without delegation does not.
 - **Parts of Docker's API.** `rustainer serve` answers the part of the

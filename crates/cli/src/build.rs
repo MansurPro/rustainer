@@ -203,7 +203,7 @@ fn append_tree<W: std::io::Write>(
     Ok(())
 }
 
-fn is_whiteout_device(md: &std::fs::Metadata) -> bool {
+pub fn is_whiteout_device(md: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     md.file_type().is_char_device() && md.rdev() == 0
 }

@@ -73,7 +73,7 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
   `build`, `down`.
 - **GPUs and models.** `--gpus all` through CDI or the NVIDIA tools; local
   LLM serving with `rustainer model run`, on the Mac's GPU too.
-- **Everything else you expect.** Volumes, `exec`, `cp`, `pause`, `stats`, `commit`, `save`/`load`, `export`/`import`,
+- **Everything else you expect.** Volumes, `exec`, `cp`, `pause`, `stats`, `top`, `diff`, `commit`, `save`/`load`, `export`/`import`,
   `-it` terminals, restart
   policies, healthchecks, logs, an event log, `push`, a local web UI.
 

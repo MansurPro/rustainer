@@ -127,6 +127,14 @@ check "a directory goes in whole" "$("$B" exec box cat /tmp/tree/deep/g 2>&1)" "
 check "from - it is a tar on standard input" \
     "$(tar -c -C "$SCRATCH/src" deep 2>/dev/null | "$B" cp - box:/srv >/dev/null 2>&1; "$B" exec box cat /srv/deep/g 2>&1)" "deeper"
 
+"$B" exec box rm /etc/motd >/dev/null 2>&1
+DIFF=$("$B" diff box 2>&1)
+contains "diff lists what the container added" "$DIFF" "A /data/sub/b"
+contains "what it deleted" "$DIFF" "D /etc/motd"
+contains "and the directory that changed under it" "$DIFF" "C /etc"
+check "and not what it left alone" "$(echo "$DIFF" | grep -c '/bin/busybox')" "0"
+contains "top lists what runs in it" "$("$B" top box 2>&1)" "sleep 300"
+
 echo
 echo "4. A container's symlinks stay the container's"
 # The host file a careless copy would reach. Absolute, so that the
