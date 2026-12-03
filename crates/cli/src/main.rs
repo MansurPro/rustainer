@@ -14,6 +14,8 @@ mod cdi;
 #[cfg(target_os = "linux")]
 mod compose;
 #[cfg(target_os = "linux")]
+mod cp;
+#[cfg(target_os = "linux")]
 mod dockerfile;
 #[cfg(target_os = "linux")]
 mod linux;

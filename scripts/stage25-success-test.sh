@@ -259,7 +259,30 @@ check "and docker volume ls --filter label= the labelled volume" \
 D volume rm labvol othervol >/dev/null 2>&1
 
 echo
-echo "10. What is not there says so"
+echo "10. cp and pause"
+D run -d --name box --network none "$IMG" sh -c 'echo inside > /f; sleep 300' >/dev/null 2>&1
+sleep 0.5
+D cp box:/f "$SCRATCH/cp-out" >/dev/null 2>&1
+check "docker cp copies a file out" "$(cat "$SCRATCH/cp-out" 2>&1)" "inside"
+echo "from outside" > "$SCRATCH/cp-in"
+D cp "$SCRATCH/cp-in" box:/tmp/renamed >/dev/null 2>&1
+check "and one in, under the name asked for" "$(D exec box cat /tmp/renamed 2>&1)" "from outside"
+D cp "$SCRATCH/share" box:/tmp >/dev/null 2>&1
+check "and a directory" "$(D exec box cat /tmp/share/f 2>&1)" "from the host"
+contains "a path that is not there is Docker's own error" "$(D cp box:/nosuch "$SCRATCH/x" 2>&1)" "Could not find the file"
+PAUSED=$(D pause box 2>&1)
+if echo "$PAUSED" | grep -q "no cgroup of its own"; then
+    skip "docker pause: this user's containers have no cgroup of their own to freeze"
+else
+    contains "docker pause pauses it, and docker ps says so" "$(D ps --format '{{.Names}} {{.Status}}' 2>&1)" "box Up (Paused)"
+    check "docker inspect too" "$(D inspect -f '{{.State.Status}} {{.State.Paused}}' box 2>&1)" "paused true"
+    D unpause box >/dev/null 2>&1
+    check "docker unpause lets it run again" "$(D exec box echo awake 2>&1)" "awake"
+fi
+D rm -f box >/dev/null 2>&1
+
+echo
+echo "11. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D swarm init 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \

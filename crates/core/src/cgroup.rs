@@ -547,6 +547,39 @@ pub fn open_existing(pid: i32) -> Option<OwnedFd> {
     crate::sys::open_path_dir(&c).ok()
 }
 
+/// The `cgroup.freeze` of container `id`, found through its init.
+///
+/// Only a cgroup that is the container's own. A container that was
+/// given none runs in whatever cgroup its caller was in, and freezing
+/// that would stop the shell that asked.
+fn freezer(init: i32, id: &str) -> std::io::Result<PathBuf> {
+    let s = std::fs::read_to_string(format!("/proc/{init}/cgroup"))?;
+    let rel = s
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .unwrap_or("/")
+        .trim();
+    let dir = PathBuf::from(CGROUP_ROOT).join(rel.trim_start_matches('/'));
+    if dir.file_name().and_then(|n| n.to_str()) != Some(&format!("rustainer-{id}")) {
+        return Err(std::io::Error::other(
+            "this container has no cgroup of its own, so there is nothing to freeze it with",
+        ));
+    }
+    Ok(dir.join("cgroup.freeze"))
+}
+
+/// Freeze or thaw every process of container `id`.
+pub fn freeze(init: i32, id: &str, on: bool) -> std::io::Result<()> {
+    write_file(&freezer(init, id)?, if on { "1" } else { "0" })
+}
+
+/// Whether container `id` is frozen.
+pub fn frozen(init: i32, id: &str) -> bool {
+    freezer(init, id)
+        .and_then(std::fs::read_to_string)
+        .is_ok_and(|s| s.trim() == "1")
+}
+
 /// The `0::` line of `/proc/self/cgroup` — our location within the hierarchy.
 pub fn own_cgroup() -> Option<String> {
     let s = std::fs::read_to_string("/proc/self/cgroup").ok()?;

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::{build, cdi, compose, stack, subids};
+use crate::{build, cdi, compose, cp, stack, subids};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -167,6 +167,15 @@ enum Command {
     Network(NetworkCmd),
     /// Show what the engine has done: starts, exits, restarts, pulls.
     Events(EventsArgs),
+    /// Freeze every process in a running container where it stands.
+    Pause { id: String },
+    /// Let a paused container run again.
+    Unpause { id: String },
+    /// Copy files between a running container and the host.
+    ///
+    /// `cp web:/etc/hosts .` and `cp ./site web:/srv`. With `-` for the
+    /// host side it is a tar archive on standard output or input.
+    Cp(cp::CpArgs),
     /// Serve the local web UI and HTTP API.
     Serve(ServeArgs),
     /// Start, stop and inspect a stack of containers described in a file.
@@ -1470,6 +1479,9 @@ fn real_main() -> Result<ExitCode> {
         Command::Network(a) => cmd_network(&paths, a),
         Command::Events(a) => cmd_events(&paths, a),
         Command::Serve(a) => cmd_serve(cli_root.clone(), a),
+        Command::Pause { id } => cmd_pause(&paths, &id, true),
+        Command::Unpause { id } => cmd_pause(&paths, &id, false),
+        Command::Cp(a) => cp::cmd_cp(&paths, cli_root.as_deref(), a),
         Command::Stack(a) => cmd_stack(&paths, a),
         Command::Supervise { id } => cmd_supervise(&paths, &id),
         Command::Forward { fd, to } => cmd_forward(fd, &to),
@@ -2429,7 +2441,12 @@ fn cmd_ps(paths: &Paths, args: PsArgs) -> Result<ExitCode> {
         // What its healthcheck last said, beside the status as Docker
         // puts it. Only while it runs: the watcher removes the file
         // when the container stops.
+        let paused = observed == Status::Running
+            && st
+                .init_pid
+                .is_some_and(|p| rustainer_core::cgroup::frozen(p, &id));
         let status = match std::fs::read_to_string(health_file(paths, &id)) {
+            _ if paused => "paused".to_owned(),
             Ok(h) if observed == Status::Running => format!("{observed} ({})", h.trim()),
             _ => observed.to_string(),
         };
@@ -2493,6 +2510,25 @@ fn cmd_exec(paths: &Paths, args: ExecArgs) -> Result<ExitCode> {
     // The exec'd command's status, not ours: `rustainer exec sh -c 'exit 7'`
     // has to be usable in a shell conditional the same way `docker exec` is.
     Ok(ExitCode::from(exit.to_shell_status().min(255) as u8))
+}
+
+fn cmd_pause(paths: &Paths, id: &str, on: bool) -> Result<ExitCode> {
+    use rustainer_core::state::Status;
+    let st = State::load(paths, id).with_context(|| format!("no such container: {id}"))?;
+    let pid = match (st.observed_status(), st.init_pid) {
+        (Status::Running, Some(pid)) => pid,
+        _ => bail!("{id} is not running"),
+    };
+    rustainer_core::cgroup::freeze(pid, id, on)
+        .with_context(|| format!("{} {id}", if on { "pausing" } else { "unpausing" }))?;
+    rustainer_core::events::record(
+        paths,
+        if on { "pause" } else { "unpause" },
+        id,
+        serde_json::json!({}),
+    );
+    println!("{id}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_stop(paths: &Paths, args: StopArgs) -> Result<ExitCode> {

@@ -419,6 +419,26 @@ fn labels_of(note: Option<&Value>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+/// Base64, for the one header Docker sends a JSON document in.
+fn base64(bytes: &[u8]) -> String {
+    const SET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | u32::from(*b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(SET[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// Where the last `n` lines of `bytes` begin.
 fn tail_start(bytes: &[u8], n: usize) -> usize {
     if n == 0 {
@@ -599,6 +619,13 @@ impl Server {
                 } else {
                     fail(stream, 404, &format!("No such container: {id}"))
                 }
+            }
+            ("POST", ["containers", id, "pause"]) => self.docker_simple(stream, id, &["pause", id]),
+            ("POST", ["containers", id, "unpause"]) => {
+                self.docker_simple(stream, id, &["unpause", id])
+            }
+            ("GET" | "HEAD" | "PUT", ["containers", id, "archive"]) => {
+                self.docker_archive(stream, req, id)
             }
             ("GET", ["containers", id, "top"]) => match self.docker_top(id) {
                 Some(v) => ok(stream, 200, &v),
@@ -930,7 +957,13 @@ impl Server {
             let cfg = Config::load(&self.paths, id).ok();
             let note = self.read_note(id);
             let network = network_of(cfg.as_ref(), note.as_ref());
-            let status = if running {
+            let paused = running
+                && st
+                    .init_pid
+                    .is_some_and(|p| rustainer_core::cgroup::frozen(p, id));
+            let status = if paused {
+                "Up (Paused)".to_owned()
+            } else if running {
                 "Up".to_owned()
             } else {
                 // Killed by a signal is 128 plus the signal, as a shell
@@ -945,7 +978,11 @@ impl Server {
                 "ImageID": "",
                 "Command": st.command.join(" "),
                 "Created": st.created_at,
-                "State": if running { "running" } else { "exited" },
+                "State": match (paused, running) {
+                    (true, _) => "paused",
+                    (_, true) => "running",
+                    _ => "exited",
+                },
                 "Status": status,
                 "Ports": cfg.as_ref().map(|c| c.ports.iter().map(|p| json!({
                     "IP": "0.0.0.0", "PrivatePort": p.container_port,
@@ -1439,8 +1476,14 @@ impl Server {
         let cfg = Config::load(&self.paths, id).ok();
         let observed = st.as_ref().map(State::observed_status);
         let running = matches!(observed, Some(Status::Running | Status::Created));
+        let paused = running
+            && st
+                .as_ref()
+                .and_then(|s| s.init_pid)
+                .is_some_and(|p| rustainer_core::cgroup::frozen(p, id));
         let status = match observed {
             None => "created",
+            Some(_) if paused => "paused",
             Some(_) if running => "running",
             Some(_) => "exited",
         };
@@ -1467,7 +1510,7 @@ impl Server {
             "State": {
                 "Status": status,
                 "Running": running,
-                "Paused": false,
+                "Paused": paused,
                 "Restarting": false,
                 "OOMKilled": st.as_ref().is_some_and(|s| s.oom_killed),
                 "Dead": false,
@@ -1497,6 +1540,95 @@ impl Server {
             },
             "Mounts": mounts_of(note.as_ref()),
         }))
+    }
+
+    /// `docker cp`, both ways. The client asks what is at a path
+    /// (`HEAD`), fetches it as a tar (`GET`), or sends a tar to unpack
+    /// into a directory (`PUT`); each is this engine's own `cp`, which
+    /// does the work from inside the container.
+    // ponytail: the archive is held in memory in both directions, like a
+    // build context. Stream it when someone copies something large.
+    fn docker_archive(
+        &self,
+        stream: &mut TcpStream,
+        req: &http::Request,
+        id: &str,
+    ) -> std::io::Result<()> {
+        use std::process::{Command, Stdio};
+        if !self.paths.dir(id).exists() {
+            return fail(stream, 404, &format!("No such container: {id}"));
+        }
+        let path = req.param("path").unwrap_or_default();
+        let at = format!("{id}:{path}");
+        if req.method == "PUT" {
+            let mut cmd = Command::new(&self.exe);
+            if let Some(root) = &self.root_arg {
+                cmd.arg("--root").arg(root);
+            }
+            let mut child = cmd
+                .args(["cp", "-", &at])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&req.body);
+            }
+            let done = child.wait_with_output()?;
+            return match done.status.success() {
+                true => empty(stream, 200),
+                false => fail(stream, 400, &String::from_utf8_lossy(&done.stderr)),
+            };
+        }
+        let (code, stat, err) = self.capture(&["cp", "--stat", &at]);
+        let Some(stat) = serde_json::from_slice::<Value>(&stat)
+            .ok()
+            .filter(|_| code == 0)
+        else {
+            let why = String::from_utf8_lossy(&err);
+            return match why.contains("no such file") {
+                true => fail(
+                    stream,
+                    404,
+                    &format!("Could not find the file {path} in container {id}"),
+                ),
+                false => fail(stream, 409, &why),
+            };
+        };
+        // The mode as Go spells one: permission bits low, the kind high.
+        let mode = stat["mode"].as_u64().unwrap_or(0) as u32;
+        let kind = match mode & 0o170000 {
+            0o040000 => 1u32 << 31,
+            0o120000 => 1 << 27,
+            _ => 0,
+        };
+        let said = json!({
+            "name": stat["name"], "size": stat["size"], "mode": kind | (mode & 0o777),
+            "mtime": rfc3339(stat["mtime"].as_u64().unwrap_or(0)),
+            "linkTarget": stat["linkTarget"],
+        });
+        let body = if req.method == "GET" {
+            let (code, tar, err) = self.capture(&["cp", &at, "-"]);
+            if code != 0 {
+                return fail(stream, 500, &String::from_utf8_lossy(&err));
+            }
+            tar
+        } else {
+            Vec::new()
+        };
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\n\
+                 Content-Type: application/x-tar\r\n\
+                 X-Docker-Container-Path-Stat: {}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                base64(said.to_string().as_bytes()),
+                body.len()
+            )
+            .as_bytes(),
+        )?;
+        stream.write_all(&body)?;
+        stream.flush()
     }
 
     /// `docker top`: what runs in the container, read from `/proc` by
@@ -2120,6 +2252,16 @@ mod tests {
         assert!(id.starts_with("776562000000"));
         assert_ne!(id[..12], docker_id("web2", None)[..12]);
         assert_eq!(docker_id("web", Some(&json!({ "Id": "abc" }))), "abc");
+    }
+
+    #[test]
+    fn base64_is_base64() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64(&[0xfb, 0xff]), "+/8=");
     }
 
     #[test]

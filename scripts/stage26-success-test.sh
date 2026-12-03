@@ -163,6 +163,13 @@ check "a service is reached by its name from another" \
 check "a published port answers on the host" "$(curl -sS -m 5 "http://127.0.0.1:$HOSTPORT/" 2>&1)" "page"
 contains "docker compose port names it" "$(COMPOSE port web 80 2>&1)" ":$HOSTPORT"
 contains "docker compose top lists each service's processes" "$(COMPOSE top 2>&1)" "sleep 300"
+COMPOSE cp compose.yaml web:/tmp/copied.yaml >/dev/null 2>&1
+contains "docker compose cp copies into the service asked for" \
+    "$(COMPOSE exec -T web cat /tmp/copied.yaml 2>&1)" "GREETING"
+COMPOSE pause db >/dev/null 2>&1
+contains "docker compose pause pauses a service" "$(COMPOSE ps --format '{{.Service}} {{.State}}' 2>&1)" "db paused"
+COMPOSE unpause db >/dev/null 2>&1
+contains "and unpause lets it run" "$(COMPOSE ps --format '{{.Service}} {{.State}}' 2>&1)" "db running"
 check "a label from the file is on the container" \
     "$(D inspect -f '{{index .Config.Labels "mine"}}' proj-web-1 2>&1)" "yes"
 

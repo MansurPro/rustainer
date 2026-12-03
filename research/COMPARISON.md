@@ -480,8 +480,10 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   process that copies bytes, which costs a hop and cannot preserve the client
   address.
 - **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
-- **`commit`, `save`/`load`, `cp`, `diff`, `stats`, `pause`.** (`top` is
-  answered through the Docker API only.)
+- **`commit`, `save`/`load`, `diff`, `stats`.** (`top` is answered
+  through the Docker API only. `cp` works on running containers only,
+  and `pause` only where the container has a cgroup of its own, which
+  an unprivileged user without delegation does not.)
 - **Parts of Docker's API.** `rustainer serve` answers the part of the
   Docker Engine API that the `docker` CLI's everyday commands use - `run`,
   `ps`, `logs`, `exec`, `inspect`, `stop`, `rm`, `pull`, `images`,
@@ -490,7 +492,7 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   Stage 26 drives it with Docker's own Compose plugin, unmodified: up,
   scale, recreate, exec, build, down. What is still missing is answered
   with a named 501: BuildKit sessions (`docker buildx`, so `compose
-  build` needs `DOCKER_BUILDKIT=0`), `cp`, `pause`, `stats`, renaming a
+  build` needs `DOCKER_BUILDKIT=0`), `stats`, renaming a
   started container, connecting a running container to a second
   network. Compose's two-services-one-alias case resolves to the first
   container rather than rotating, since names here are `/etc/hosts`

@@ -1,0 +1,150 @@
+#!/bin/bash
+# Stage 27 success test - pause, and cp.
+#
+#   sudo bash scripts/stage27-success-test.sh
+#
+# Two things done to a running container from outside it.
+#
+# `pause` freezes its cgroup: every process stops where it stands and
+# none of them is told. The test is a counter that stops counting.
+#
+# `cp` moves files in and out, and the part worth testing is where it
+# does the work. A container's files are reached by joining its mount
+# namespace, not by walking /proc/<pid>/root from the host, because
+# from the host a symlink the container made to /etc is a symlink to
+# the HOST's /etc. So the assertions that matter here plant exactly
+# that symlink and check which file was read, and which was written.
+
+set -u
+cd "$(dirname "$0")/.." || exit 1
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/rustainer-target}"
+
+PASS=0
+FAIL=0
+SKIP=0
+ok() { PASS=$((PASS + 1)); echo "  PASS  $1"; }
+bad() { FAIL=$((FAIL + 1)); echo "  FAIL  $1"; }
+skip() { SKIP=$((SKIP + 1)); echo "  SKIP  $1"; }
+check() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (got '$2', want '$3')"; fi; }
+contains() { case "$2" in *"$3"*) ok "$1" ;; *) bad "$1 (got '$(echo "$2" | head -c 160)')" ;; esac; }
+
+[ "$(uname -s)" = Linux ] || { echo "needs Linux" >&2; exit 2; }
+B="${RUSTAINER_BIN:-}"
+if [ -z "$B" ]; then
+    cargo build --release --quiet || exit 1
+    B="$CARGO_TARGET_DIR/release/rustainer"
+fi
+[ -x "$B" ] || { echo "no rustainer binary at '$B'" >&2; exit 2; }
+
+SCRATCH=$(mktemp -d "${TMPDIR:-/tmp}/rustainer-stage27.XXXXXX")
+MOUNTED_TMPFS=no
+if [ "$(stat -fc %T "$SCRATCH")" = overlayfs ]; then
+    mount -t tmpfs -o size=2g tmpfs "$SCRATCH" 2>/dev/null && MOUNTED_TMPFS=yes
+fi
+export RUSTAINER_ROOT="$SCRATCH/state"
+export RUSTAINER_IMAGE_ROOT="$SCRATCH/images"
+mkdir -p "$RUSTAINER_IMAGE_ROOT"
+SERVE_PID=
+cleanup() {
+    [ -n "$SERVE_PID" ] && kill "$SERVE_PID" 2>/dev/null
+    "$B" ps -a 2>/dev/null | tail -n +2 | awk '{print $1}' \
+        | while read -r c; do [ -n "$c" ] && "$B" rm --force "$c" >/dev/null 2>&1; done
+    if [ "$MOUNTED_TMPFS" = yes ]; then
+        for _ in 1 2 3 4 5 6; do umount "$SCRATCH" 2>/dev/null && break; sleep 0.5; done
+    fi
+    rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+echo "kernel $(uname -r) $(uname -m), uid $(id -u)"
+
+# shellcheck source=scripts/registry-fallback.sh
+. "$(dirname "$0")/registry-fallback.sh"
+try_pull alpine:3.21
+case $? in
+    0) IMG=$PULLED ;;
+    2) echo "every registry rate-limited this address" >&2; exit 2 ;;
+    *) echo "cannot pull an image: $PULL_ERR" >&2; exit 2 ;;
+esac
+
+
+SERVE_PID=
+echo
+echo "1. Pause"
+"$B" run -d --name tick --network none "$IMG" sh -c 'i=0; while true; do i=$((i+1)); echo $i > /count; sleep 0.1; done' >/dev/null 2>&1
+sleep 1
+PAUSE_OUT=$("$B" pause tick 2>&1); PAUSE_RC=$?
+if [ "$PAUSE_RC" -ne 0 ] && echo "$PAUSE_OUT" | grep -q "no cgroup of its own"; then
+    skip "pause: this user's containers have no cgroup of their own to freeze"
+    contains "and the refusal says why" "$PAUSE_OUT" "nothing to freeze it with"
+else
+    check "pause succeeds" "$PAUSE_RC" "0"
+    contains "ps shows it paused" "$("$B" ps 2>&1)" "paused"
+    # Read from outside: a command sent in would freeze with the rest.
+    PID=$("$B" ps | awk '$1 == "tick" { print $3 }')
+    A=$(cat "/proc/$PID/root/count" 2>/dev/null)
+    sleep 0.6
+    C=$(cat "/proc/$PID/root/count" 2>/dev/null)
+    check "a paused container's processes do not run" "$A" "$C"
+    check "unpause succeeds" "$("$B" unpause tick >/dev/null 2>&1; echo $?)" "0"
+    sleep 0.6
+    D=$("$B" exec tick cat /count 2>/dev/null)
+    check "and it carries on from where it stood" "$([ "$D" -gt "$C" ] && echo counting)" "counting"
+    "$B" pause tick >/dev/null 2>&1
+    timeout 30 "$B" stop -t 1 tick >/dev/null 2>&1
+    check "a paused container can still be stopped" "$?" "0"
+    contains "pausing is in the event log" "$("$B" events --since 900 --limit 200 2>&1)" "pause"
+fi
+"$B" rm --force tick >/dev/null 2>&1
+refused() { if "$@" >/dev/null 2>&1; then bad "$DESC"; else ok "$DESC"; fi; }
+DESC="pausing a container that is not there is refused"; refused "$B" pause nosuch
+
+echo
+echo "2. Copying out"
+"$B" run -d --name box --network none "$IMG" sh -c 'mkdir -p /data/sub; echo one > /data/a; echo two > /data/sub/b; ln -s a /data/link; sleep 300' >/dev/null 2>&1
+sleep 0.5
+OUT="$SCRATCH/out"; mkdir -p "$OUT"
+"$B" cp box:/data/a "$OUT/a.txt" >/dev/null 2>&1
+check "a file comes out under the name asked for" "$(cat "$OUT/a.txt" 2>&1)" "one"
+"$B" cp box:/data/a "$OUT" >/dev/null 2>&1
+check "or into a directory, under its own" "$(cat "$OUT/a" 2>&1)" "one"
+"$B" cp box:/data "$OUT/tree" >/dev/null 2>&1
+check "a directory comes out whole" "$(cat "$OUT/tree/sub/b" 2>&1)" "two"
+check "a symlink comes out as a symlink" "$(readlink "$OUT/tree/link" 2>&1)" "a"
+check "to - it is a tar on standard output" \
+    "$("$B" cp box:/data/sub - 2>/dev/null | tar -t 2>/dev/null | sort | tr '\n' ' ')" "sub/ sub/b "
+DESC="a path that is not there is refused"; refused "$B" cp box:/nosuch "$OUT/x"
+check "and leaves nothing half-made behind" "$(ls -A "$OUT" | grep -c rustainer-cp)" "0"
+
+echo
+echo "3. Copying in"
+mkdir -p "$SCRATCH/src/deep"; echo "from host" > "$SCRATCH/src/f"; echo "deeper" > "$SCRATCH/src/deep/g"
+"$B" cp "$SCRATCH/src/f" box:/tmp/renamed >/dev/null 2>&1
+check "a file goes in under the name asked for" "$("$B" exec box cat /tmp/renamed 2>&1)" "from host"
+"$B" cp "$SCRATCH/src/f" box:/tmp >/dev/null 2>&1
+check "or into a directory, under its own" "$("$B" exec box cat /tmp/f 2>&1)" "from host"
+"$B" cp "$SCRATCH/src" box:/tmp/tree >/dev/null 2>&1
+check "a directory goes in whole" "$("$B" exec box cat /tmp/tree/deep/g 2>&1)" "deeper"
+check "from - it is a tar on standard input" \
+    "$(tar -c -C "$SCRATCH/src" deep 2>/dev/null | "$B" cp - box:/srv >/dev/null 2>&1; "$B" exec box cat /srv/deep/g 2>&1)" "deeper"
+
+echo
+echo "4. A container's symlinks stay the container's"
+# The host file a careless copy would reach. Absolute, so that the
+# same path means something inside the container too.
+mkdir -p "$SCRATCH/victim"; echo "host secret" > "$SCRATCH/victim/secret"
+"$B" exec box sh -c "mkdir -p '$SCRATCH/victim' /trap && echo 'container file' > '$SCRATCH/victim/secret' && ln -s '$SCRATCH/victim' /trap/dir && ln -s '$SCRATCH/victim/secret' /trap/file" >/dev/null 2>&1
+"$B" cp box:/trap/dir/secret "$OUT/read-through" >/dev/null 2>&1
+check "reading through a symlinked directory reads the container's file" "$(cat "$OUT/read-through" 2>&1)" "container file"
+echo "overwritten" > "$SCRATCH/src/secret"
+"$B" cp "$SCRATCH/src/secret" box:/trap/dir >/dev/null 2>&1
+check "writing through one writes the container's file" \
+    "$("$B" exec box cat "$SCRATCH/victim/secret" 2>&1)" "overwritten"
+check "and the host's file of that name is untouched" "$(cat "$SCRATCH/victim/secret")" "host secret"
+"$B" stop -t 1 box >/dev/null 2>&1
+DESC="a stopped container is refused, and says so"; refused "$B" cp box:/data/a "$OUT/late"
+contains "in words" "$("$B" cp box:/data/a "$OUT/late" 2>&1)" "not running"
+"$B" rm --force box >/dev/null 2>&1
+
+echo
+echo "$PASS passed, $FAIL failed, $SKIP skipped"
+[ "$FAIL" -eq 0 ]
