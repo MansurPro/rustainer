@@ -80,7 +80,8 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
 ## What it does not do
 
 Swarm, plugins, Windows containers, cgroup v1, checkpoint/restore, and
-BuildKit's `buildx` protocol. It is a young project: Docker has a decade of
+BuildKit's extras (cache import and export, multi-platform builds, build
+graphs sent as LLB). It is a young project: Docker has a decade of
 production hardening that this does not. [`research/COMPARISON.md`](research/COMPARISON.md)
 keeps the full list of gaps, including the ones measuring found.
 
@@ -657,13 +658,21 @@ rather than ignored, because the next call may be a removal. `top`,
 `logs --tail` and `rename` (before a container is started) are there.
 That is what Docker's `docker compose` plugin needs, and stage 26 runs
 it unmodified: `up -d`, `ps`, `logs`, `exec`, `top`, `port`, `--scale`,
-recreating a service whose configuration changed, `build` and `run`
-(with `DOCKER_BUILDKIT=0`, since the builder here is the classic one),
+recreating a service whose configuration changed, `build` and `run`,
 `stop` and `down -v`. A service is reached by its name through
 `--network-alias`, which is a line in its peers' `/etc/hosts`.
 Everything else is answered with a 501 that names the request, so a
-tool finds out at the call that is missing: BuildKit sessions and
-swarm. `docker commit`, `save` and `load` are this engine's own: an
+tool finds out at the call that is missing: swarm, for one.
+`docker build` as the CLI does it today - `docker buildx build`, in
+BuildKit's protocol - works: gRPC over HTTP/2 on two connections, one
+of them reversed so that this server asks the client for the
+Dockerfile and the context a file at a time, with this engine's own
+builder doing the build and its output sent as the progress. The
+HTTP/2 is written out here (`crates/api/src/h2.rs`), since the usual
+crate for it brings an async runtime. What that covers is a
+Dockerfile and a local context; cache import and export, multi-platform
+builds, secrets and SSH forwarded through the session, and build
+graphs sent as LLB are refused or not read. `docker commit`, `save` and `load` are this engine's own: an
 archive is an OCI image layout, which Docker 25 and later read and
 write too. `docker stats` reads the container's cgroup counters, a sample
 a second. `docker pause` freezes the container's cgroup, and `docker cp`

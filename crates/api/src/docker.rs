@@ -522,6 +522,8 @@ impl Server {
             "info",
             "containers",
             "commit",
+            "grpc",
+            "session",
             "build",
             "events",
             "images",
@@ -539,6 +541,35 @@ impl Server {
         Some(match (req.method.as_str(), parts.as_slice()) {
             ("GET" | "HEAD", ["_ping"]) => send(stream, 200, "text/plain", b"OK"),
             ("POST", ["build"]) => self.docker_build(stream, req),
+            // BuildKit: what `docker build` speaks since it became
+            // `docker buildx build`. Both are HTTP/2 from here on.
+            ("POST", ["grpc" | "session"]) => {
+                let upgrade = "HTTP/1.1 101 Switching Protocols\r\n\
+                               Connection: Upgrade\r\nUpgrade: h2c\r\n\r\n";
+                let begun = stream
+                    .set_read_timeout(None)
+                    .and_then(|()| stream.write_all(upgrade.as_bytes()))
+                    .and_then(|()| stream.flush());
+                if let Err(e) = begun {
+                    return Some(Err(e));
+                }
+                // Either way the connection is over when this returns;
+                // how it ended is the client's business by then.
+                let _ = match parts[0] {
+                    "grpc" => crate::buildkit::serve(
+                        stream,
+                        crate::buildkit::Engine {
+                            exe: self.exe.clone(),
+                            root_arg: self.root_arg.clone(),
+                        },
+                    ),
+                    _ => crate::buildkit::session(
+                        stream,
+                        req.header("x-docker-expose-session-uuid").unwrap_or(""),
+                    ),
+                };
+                Ok(())
+            }
             ("GET", ["events"]) => self.docker_events(stream, req),
             ("GET", ["version"]) => ok(stream, 200, &self.docker_version()),
             ("GET", ["info"]) => ok(stream, 200, &self.docker_info()),
