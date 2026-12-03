@@ -193,6 +193,8 @@ enum Command {
     /// `cp web:/etc/hosts .` and `cp ./site web:/srv`. With `-` for the
     /// host side it is a tar archive on standard output or input.
     Cp(cp::CpArgs),
+    /// Give a container that is not running another name.
+    Rename { id: String, name: String },
     /// Show what a container has added, changed and deleted.
     Diff { id: String },
     /// List the processes running in a container.
@@ -1511,6 +1513,7 @@ fn real_main() -> Result<ExitCode> {
         Command::Unpause { id } => cmd_pause(&paths, &id, false),
         Command::Cp(a) => cp::cmd_cp(&paths, cli_root.as_deref(), a),
         Command::Export(a) => cp::cmd_export(&paths, a),
+        Command::Rename { id, name } => cmd_rename(&paths, &id, &name),
         Command::Diff { id } => cp::cmd_diff(&paths, &id),
         Command::Top { id } => {
             let Some(top) = rustainer_api::container_top(&paths, &id) else {
@@ -2639,6 +2642,72 @@ fn cmd_stats(paths: &Paths, ids: Vec<String>, no_stream: bool) -> Result<ExitCod
             return Ok(ExitCode::SUCCESS);
         }
     }
+}
+
+/// A container's name is its id: the name of its state directory, of
+/// its writable layer's directory, and a field in what both hold. For
+/// one that is not running that is all it is, and renaming is moving
+/// those. A running one also has the name in its cgroup and in its
+/// peers' hosts files, held by a supervisor that knows it by the old
+/// one - so that is refused, and says to stop it first.
+fn cmd_rename(paths: &Paths, id: &str, name: &str) -> Result<ExitCode> {
+    use rustainer_core::state::Status;
+    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+        bail!("{name:?} is not a usable container name");
+    }
+    let lock = rustainer_core::state::Lock::acquire(&paths.lock_file(id))
+        .with_context(|| format!("no such container: {id}"))?;
+    let mut st = State::load(paths, id).with_context(|| format!("no such container: {id}"))?;
+    if matches!(st.observed_status(), Status::Running | Status::Created) {
+        bail!("{id} is running; stop it, rename it, and start it again");
+    }
+    if paths.dir(name).exists() {
+        bail!("container {name} already exists");
+    }
+    let mut cfg = Config::load(paths, id)
+        .with_context(|| format!("{id} has no stored configuration to rename"))?;
+    // Paths that have the old name in them: under the state directory,
+    // and under the store, where an image's container keeps its layer.
+    let moves = [
+        (paths.dir(id), paths.dir(name)),
+        (
+            Store::default_root().join("containers").join(id),
+            Store::default_root().join("containers").join(name),
+        ),
+    ];
+    let moved = |p: &Option<String>| -> Option<String> {
+        let p = p.as_ref()?;
+        for (from, to) in &moves {
+            if let Ok(rest) = Path::new(p).strip_prefix(from) {
+                return Some(to.join(rest).to_string_lossy().into_owned());
+            }
+        }
+        Some(p.clone())
+    };
+    cfg.overlay_dir = moved(&cfg.overlay_dir);
+    cfg.rootfs = moved(&cfg.rootfs);
+    st.rootfs = moved(&st.rootfs);
+    // A hostname nobody chose follows the name; one that was chosen stays.
+    if cfg.hostname == id {
+        cfg.hostname = name.to_owned();
+    }
+    if st.hostname.as_deref() == Some(id) {
+        st.hostname = Some(name.to_owned());
+    }
+    cfg.id = name.to_owned();
+    st.id = name.to_owned();
+    drop(lock);
+    for (from, to) in &moves {
+        if from.exists() {
+            std::fs::rename(from, to)
+                .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+        }
+    }
+    cfg.store(paths)?;
+    st.store(paths)?;
+    rustainer_core::events::record(paths, "rename", name, serde_json::json!({ "from": id }));
+    println!("{name}");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_pause(paths: &Paths, id: &str, on: bool) -> Result<ExitCode> {

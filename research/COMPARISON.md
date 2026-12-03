@@ -481,9 +481,8 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   address.
 - **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
 - **A few corners.** `commit --change` and `import --change` take
-  CMD, ENTRYPOINT, ENV, WORKDIR, USER, LABEL and STOPSIGNAL only. `cp`
-  reads from a stopped container but writes only into a running one. A
-  started container cannot be renamed.
+  CMD, ENTRYPOINT, ENV, WORKDIR, USER, LABEL and STOPSIGNAL only. A
+  running container cannot be renamed; a stopped one can.
   `pause` works only where the container has a cgroup of its own, which
   an unprivileged user without delegation does not.
 - **Parts of Docker's API.** `rustainer serve` answers the part of the
@@ -495,7 +494,7 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   scale, recreate, exec, build, down. What is still missing is answered
   with a named 501: BuildKit sessions (`docker buildx`, so `compose
   build` needs `DOCKER_BUILDKIT=0`), renaming a
-  started container, connecting a running container to a second
+  running container, connecting a running container to a second
   network. Replicas sharing one alias are all listed, and each
   client's list starts at a different one, which spreads clients across
   them; it is not DNS round-robin, since names here are `/etc/hosts`

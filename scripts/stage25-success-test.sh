@@ -304,7 +304,13 @@ contains "docker export writes the container's filesystem" \
     "$(timeout -s KILL 60 "$DOCKER" export box 2>/dev/null | tar -t 2>/dev/null | grep -x -e made -e ./made)" "made"
 D commit -c 'CMD ["cat", "/made"]' box apisnap:2 >/dev/null 2>&1
 check "docker commit --change sets the image's command" "$(D run --rm --network none apisnap:2 2>&1)" "made"
-D rm -f box >/dev/null 2>&1
+contains "docker rename refuses a running container, and says why" "$(D rename box renamed 2>&1)" "stop it"
+D stop -t 1 box >/dev/null 2>&1
+D rename box renamed >/dev/null 2>&1
+D start renamed >/dev/null 2>&1
+check "docker rename gives a stopped one its new name, and it starts under it" \
+    "$(D exec renamed cat /made 2>&1)" "made"
+D rm -f renamed >/dev/null 2>&1
 timeout -s KILL 60 "$DOCKER" save -o "$SCRATCH/api.tar" apisnap:1 >/dev/null 2>&1
 contains "docker save writes an archive of it" "$(tar -tf "$SCRATCH/api.tar" 2>&1)" "index.json"
 D rmi apisnap:1 >/dev/null 2>&1
