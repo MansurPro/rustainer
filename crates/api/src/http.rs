@@ -161,7 +161,8 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, Error> {
         || (method == "POST"
             && (path_only.ends_with("/import")
                 || path_only.ends_with("/build")
-                || path_only.ends_with("/images/load")));
+                || path_only.ends_with("/images/load")
+                || path_only.ends_with("/images/create")));
     let limit = if is_upload { MAX_UPLOAD } else { MAX_BODY };
     if content_length > limit {
         return Err(Error::BodyTooLarge);

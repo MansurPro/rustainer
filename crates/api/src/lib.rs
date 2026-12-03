@@ -456,7 +456,15 @@ impl Server {
     /// cgroup counters, sampled now. `null` where the host gives us no
     /// cgroup, which is a real and common state and not an error.
     fn stats(&self, id: &str) -> Value {
-        let Ok(st) = State::load(&self.paths, id) else {
+        container_stats(&self.paths, id)
+    }
+}
+
+/// cgroup counters of one container, sampled now. Here and not behind
+/// the server, because the command line shows the same numbers.
+pub fn container_stats(paths: &Paths, id: &str) -> Value {
+    {
+        let Ok(st) = State::load(paths, id) else {
             return json!({ "error": "no such container" });
         };
         let Some(pid) = st
@@ -550,7 +558,9 @@ impl Server {
             "sampled_at_usec": now_usec(),
         })
     }
+}
 
+impl Server {
     fn logs(&self, stream: &mut TcpStream, id: &str, req: &http::Request) -> std::io::Result<()> {
         let tail: usize = req
             .param("tail")

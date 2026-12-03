@@ -174,6 +174,16 @@ enum Command {
     /// Make an image of a container: what it has written becomes one
     /// more layer on the image it was started from.
     Commit(archive::CommitArgs),
+    /// Make a one-layer image from a tar of a root filesystem.
+    Import(archive::ImportArgs),
+    /// Show what running containers are using: CPU, memory, processes.
+    Stats {
+        /// One reading, then exit.
+        #[arg(long)]
+        no_stream: bool,
+        /// Only these containers. Every running one otherwise.
+        ids: Vec<String>,
+    },
     /// Freeze every process in a running container where it stands.
     Pause { id: String },
     /// Let a paused container run again.
@@ -1489,6 +1499,8 @@ fn real_main() -> Result<ExitCode> {
         Command::Save(a) => archive::cmd_save(a),
         Command::Load(a) => archive::cmd_load(a),
         Command::Commit(a) => archive::cmd_commit(&paths, a),
+        Command::Import(a) => archive::cmd_import(a),
+        Command::Stats { no_stream, ids } => cmd_stats(&paths, ids, no_stream),
         Command::Pause { id } => cmd_pause(&paths, &id, true),
         Command::Unpause { id } => cmd_pause(&paths, &id, false),
         Command::Cp(a) => cp::cmd_cp(&paths, cli_root.as_deref(), a),
@@ -2520,6 +2532,87 @@ fn cmd_exec(paths: &Paths, args: ExecArgs) -> Result<ExitCode> {
     // The exec'd command's status, not ours: `rustainer exec sh -c 'exit 7'`
     // has to be usable in a shell conditional the same way `docker exec` is.
     Ok(ExitCode::from(exit.to_shell_status().min(255) as u8))
+}
+
+/// Two readings a second apart, because the CPU counter is a total and
+/// the only form of it anybody wants is a rate.
+fn cmd_stats(paths: &Paths, ids: Vec<String>, no_stream: bool) -> Result<ExitCode> {
+    use rustainer_core::state::Status;
+    use std::io::IsTerminal;
+    let sample = |ids: &[String]| -> Vec<serde_json::Value> {
+        ids.iter()
+            .map(|id| rustainer_api::container_stats(paths, id))
+            .collect()
+    };
+    let mib = |v: &serde_json::Value| match v.as_u64() {
+        Some(b) => format!("{:.1}MiB", b as f64 / 1048576.0),
+        None => "-".into(),
+    };
+    let mut first = true;
+    loop {
+        let ids: Vec<String> = if ids.is_empty() {
+            let mut all = paths.list().unwrap_or_default();
+            all.retain(|id| {
+                State::load(paths, id).is_ok_and(|s| s.observed_status() == Status::Running)
+            });
+            all.sort();
+            all
+        } else {
+            ids.clone()
+        };
+        let before = sample(&ids);
+        std::thread::sleep(Duration::from_secs(1));
+        let after = sample(&ids);
+        if !first && std::io::stdout().is_terminal() {
+            print!("\x1b[H\x1b[2J");
+        }
+        first = false;
+        println!(
+            "{:<20} {:>7} {:>12} {:>12} {:>6} {:>12} {:>12}",
+            "NAME", "CPU %", "MEM", "LIMIT", "PIDS", "NET RX", "NET TX"
+        );
+        for ((id, a), b) in ids.iter().zip(&before).zip(&after) {
+            if let Some(e) = b["error"].as_str() {
+                bail!("{id}: {e}");
+            }
+            let cpu = match (a["cpu_usec"].as_u64(), b["cpu_usec"].as_u64()) {
+                (Some(x), Some(y)) => {
+                    let span = b["sampled_at_usec"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .saturating_sub(a["sampled_at_usec"].as_u64().unwrap_or(0))
+                        .max(1);
+                    format!("{:.1}", y.saturating_sub(x) as f64 * 100.0 / span as f64)
+                }
+                _ => "-".into(),
+            };
+            // What the cgroup is charged where that is counted, else
+            // the resident memory of its processes.
+            let mem = match b["memory_current"].is_u64() {
+                true => &b["memory_current"],
+                false => &b["memory_rss"],
+            };
+            let limit = match b["memory_max"].as_str().and_then(|m| m.parse::<u64>().ok()) {
+                Some(l) => mib(&serde_json::json!(l)),
+                None => "-".into(),
+            };
+            println!(
+                "{:<20} {:>7} {:>12} {:>12} {:>6} {:>12} {:>12}",
+                id,
+                cpu,
+                mib(mem),
+                limit,
+                b["pids_current"]
+                    .as_u64()
+                    .map_or("-".into(), |p| p.to_string()),
+                mib(&b["net_rx"]),
+                mib(&b["net_tx"]),
+            );
+        }
+        if no_stream {
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
 }
 
 fn cmd_pause(paths: &Paths, id: &str, on: bool) -> Result<ExitCode> {
