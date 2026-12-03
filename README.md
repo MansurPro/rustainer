@@ -661,7 +661,8 @@ recreating a service whose configuration changed, `build` and `run`
 `--network-alias`, which is a line in its peers' `/etc/hosts`.
 Everything else is answered with a 501 that names the request, so a
 tool finds out at the call that is missing: BuildKit sessions and
-swarm. `docker pause` freezes the container's cgroup, and `docker cp`
+swarm. `docker stats` reads the container's cgroup counters, a sample
+a second. `docker pause` freezes the container's cgroup, and `docker cp`
 is this engine's `cp`, which reads and writes from inside the
 container's mount namespace, so a symlink the container made cannot
 point the copy at a host file. `docker events` follows this engine's own event log. `docker build` works through the classic
