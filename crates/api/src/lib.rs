@@ -36,6 +36,10 @@
 
 mod docker;
 pub use docker::container_top;
+mod buildkit;
+mod buildkit_caps;
+mod h2;
+mod h2_tables;
 pub mod http;
 
 use std::io::Read;

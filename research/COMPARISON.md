@@ -480,6 +480,16 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   process that copies bytes, which costs a hop and cannot preserve the client
   address.
 - **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
+- **Most of BuildKit.** `docker build` and `docker compose build` work
+  as their CLIs now send them, in BuildKit's protocol - but what answers
+  is this engine's builder behind the `dockerfile.v0` frontend, with a
+  local directory as the context. Not there: cache import and export
+  (`--cache-from`, `--cache-to`), multi-platform builds, `--secret` and
+  `--ssh` forwarded through the session, Git and tar contexts, named
+  contexts, attestations, build history, `docker buildx bake`'s graph
+  features, and any client that sends LLB instead of naming a frontend.
+  Progress is one step for the whole build, with the builder's output
+  as its log, rather than a step for each instruction.
 - **A few corners.** `commit --change` and `import --change` take
   CMD, ENTRYPOINT, ENV, WORKDIR, USER, LABEL and STOPSIGNAL only. A
   running container cannot be renamed; a stopped one can.
@@ -492,8 +502,7 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   labels and `--filter` - and stage 25 drives it with the real CLI.
   Stage 26 drives it with Docker's own Compose plugin, unmodified: up,
   scale, recreate, exec, build, down. What is still missing is answered
-  with a named 501: BuildKit sessions (`docker buildx`, so `compose
-  build` needs `DOCKER_BUILDKIT=0`), renaming a
+  with a named 501 or a named gRPC status: renaming a
   running container, connecting a running container to a second
   network. Replicas sharing one alias are all listed, and each
   client's list starts at a different one, which spreads clients across

@@ -1,0 +1,876 @@
+//! BuildKit's protocol, as far as `docker build` goes.
+//!
+//! Since Docker 23 `docker build` is `docker buildx build`, and buildx
+//! does not send a tar to `POST /build`. It opens two connections and
+//! speaks gRPC on both. On `/grpc` it is the client: it asks what the
+//! builder can do, starts a build (`Control.Solve`), listens for
+//! progress (`Control.Status`), and through a second service
+//! (`LLBBridge`) asks the builder to run the Dockerfile frontend. On
+//! `/session` the roles are reversed - the daemon is the client, and
+//! asks buildx for the Dockerfile and the build context, file by file
+//! (`FileSync.DiffCopy`).
+//!
+//! This is that conversation with this engine's own builder at the
+//! other end of it. BuildKit proper turns a Dockerfile into a graph of
+//! operations and solves the graph; none of that is here, and none of
+//! it is asked for: buildx names the frontend (`dockerfile.v0`) and
+//! its options, and what comes back is a reference to a result. So the
+//! Dockerfile and context are fetched into a directory, `rustainer
+//! build` builds them, and its output is sent as the build's log.
+//!
+//! The message shapes were read off a real build against Docker 28
+//! (`moby/buildkit` v0.25), and are written out by hand below: a dozen
+//! small protobuf messages do not justify a code generator and the
+//! async runtime the usual one assumes.
+// ponytail: one frontend (dockerfile.v0), one context (a local
+// directory), one exporter (the image store). Git and tar contexts,
+// named contexts, secrets, SSH, cache import/export and multi-platform
+// builds are refused by name or ignored; each is an option to read and
+// a flag to pass when the builder underneath has it.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, Write};
+use std::net::TcpStream;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::buildkit_caps;
+use crate::h2::{self, Headers, Stream};
+
+// --- protobuf, the little of it ---------------------------------------------
+
+/// A protobuf message being written.
+#[derive(Default)]
+struct Pb(Vec<u8>);
+
+impl Pb {
+    fn varint(&mut self, mut v: u64) {
+        while v >= 0x80 {
+            self.0.push(v as u8 | 0x80);
+            v >>= 7;
+        }
+        self.0.push(v as u8);
+    }
+    fn uint(mut self, field: u32, v: u64) -> Self {
+        if v != 0 {
+            self.varint(u64::from(field) << 3);
+            self.varint(v);
+        }
+        self
+    }
+    fn bytes(mut self, field: u32, v: &[u8]) -> Self {
+        self.varint(u64::from(field) << 3 | 2);
+        self.varint(v.len() as u64);
+        self.0.extend_from_slice(v);
+        self
+    }
+    fn string(self, field: u32, v: &str) -> Self {
+        match v.is_empty() {
+            true => self,
+            false => self.bytes(field, v.as_bytes()),
+        }
+    }
+    fn message(self, field: u32, m: &Pb) -> Self {
+        self.bytes(field, &m.0)
+    }
+    /// One entry of a `map<string, string>`.
+    fn entry(self, field: u32, k: &str, v: &str) -> Self {
+        self.message(field, &Pb::default().string(1, k).string(2, v))
+    }
+}
+
+enum Field<'a> {
+    Int(u64),
+    Bytes(&'a [u8]),
+}
+
+/// The fields of a message, in order. `None` if it is not one.
+fn fields(mut buf: &[u8]) -> Option<Vec<(u32, Field<'_>)>> {
+    fn varint(buf: &mut &[u8]) -> Option<u64> {
+        let mut v = 0u64;
+        for shift in (0..64).step_by(7) {
+            let (b, rest) = buf.split_first()?;
+            *buf = rest;
+            v |= u64::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut out = Vec::new();
+    while !buf.is_empty() {
+        let key = varint(&mut buf)?;
+        let field = u32::try_from(key >> 3).ok()?;
+        match key & 7 {
+            0 => out.push((field, Field::Int(varint(&mut buf)?))),
+            2 => {
+                let len = usize::try_from(varint(&mut buf)?).ok()?;
+                if len > buf.len() {
+                    return None;
+                }
+                let (v, rest) = buf.split_at(len);
+                buf = rest;
+                out.push((field, Field::Bytes(v)));
+            }
+            1 => buf = buf.get(8..)?,
+            5 => buf = buf.get(4..)?,
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn text(v: &[u8]) -> String {
+    String::from_utf8_lossy(v).into_owned()
+}
+
+/// The entries of a `map<string, string>` field.
+fn map_of(msg: &[(u32, Field<'_>)], field: u32) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (f, v) in msg {
+        if let (true, Field::Bytes(entry)) = (*f == field, v) {
+            let (mut k, mut val) = (String::new(), String::new());
+            for (ef, ev) in fields(entry).unwrap_or_default() {
+                match (ef, ev) {
+                    (1, Field::Bytes(b)) => k = text(b),
+                    (2, Field::Bytes(b)) => val = text(b),
+                    _ => {}
+                }
+            }
+            out.push((k, val));
+        }
+    }
+    out
+}
+
+fn string_of(msg: &[(u32, Field<'_>)], field: u32) -> String {
+    msg.iter()
+        .find_map(|(f, v)| match (f, v) {
+            (f, Field::Bytes(b)) if *f == field => Some(text(b)),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+// --- builds in progress -----------------------------------------------------
+
+/// What `Control.Solve` asked for.
+#[derive(Clone, Default)]
+struct Asked {
+    session: String,
+    /// The image name to give the result, if one was asked for.
+    name: String,
+}
+
+#[derive(Default)]
+struct Progress {
+    /// Encoded `StatusResponse` messages, in the order they happened.
+    status: Vec<Vec<u8>>,
+    /// No more status will come.
+    finished: bool,
+    asked: Option<Asked>,
+    /// What the frontend's run came to: what to tell the exporter.
+    built: Option<Result<Vec<(String, String)>, String>>,
+    /// The client has said the frontend is done.
+    returned: bool,
+}
+
+/// One build, shared by the several calls that are about it.
+#[derive(Default)]
+struct Build {
+    progress: Mutex<Progress>,
+    moved: Condvar,
+}
+
+impl Build {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn update(&self, change: impl FnOnce(&mut Progress)) {
+        change(&mut self.lock());
+        self.moved.notify_all();
+    }
+    /// Wait until `ready` gives something, or too long has passed.
+    fn wait<T>(
+        &self,
+        limit: Duration,
+        mut ready: impl FnMut(&mut Progress) -> Option<T>,
+    ) -> Option<T> {
+        let until = std::time::Instant::now() + limit;
+        let mut p = self.lock();
+        loop {
+            if let Some(v) = ready(&mut p) {
+                return Some(v);
+            }
+            let left = until.checked_duration_since(std::time::Instant::now())?;
+            p = self
+                .moved
+                .wait_timeout(p, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+fn builds() -> &'static Mutex<HashMap<String, Arc<Build>>> {
+    static BUILDS: OnceLock<Mutex<HashMap<String, Arc<Build>>>> = OnceLock::new();
+    BUILDS.get_or_init(Default::default)
+}
+
+fn build_for(reference: &str) -> Arc<Build> {
+    let mut all = builds().lock().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(all.entry(reference.to_owned()).or_default())
+}
+
+fn sessions() -> &'static Mutex<HashMap<String, Arc<h2::Client>>> {
+    static SESSIONS: OnceLock<Mutex<HashMap<String, Arc<h2::Client>>>> = OnceLock::new();
+    SESSIONS.get_or_init(Default::default)
+}
+
+/// How long a build may run before the calls waiting on it give up.
+const BUILD_LIMIT: Duration = Duration::from_secs(4 * 3600);
+
+// --- progress, in BuildKit's words -------------------------------------------
+
+fn now() -> Pb {
+    let t = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Pb::default()
+        .uint(1, t.as_secs())
+        .uint(2, u64::from(t.subsec_nanos()))
+}
+
+/// One step of a build as the client draws it: a line with a name, a
+/// clock, and an outcome.
+struct Vertex {
+    digest: String,
+    name: String,
+    started: Pb,
+}
+
+impl Vertex {
+    fn start(build: &Build, name: &str) -> Self {
+        // A vertex is known by a digest. Nothing is hashed here to
+        // deserve one, so it is the digest of the name and the time.
+        let seed = format!("{name}{:?}", SystemTime::now());
+        let v = Self {
+            digest: rustainer_image::registry::sha256_hex(seed.as_bytes()),
+            name: name.to_owned(),
+            started: now(),
+        };
+        v.say(build, None, "");
+        v
+    }
+    fn say(&self, build: &Build, completed: Option<Pb>, error: &str) {
+        let mut vertex = Pb::default()
+            .string(1, &self.digest)
+            .string(3, &self.name)
+            .message(5, &self.started);
+        if let Some(at) = completed {
+            vertex = vertex.message(6, &at);
+        }
+        let msg = Pb::default().message(1, &vertex.string(7, error));
+        build.update(|p| p.status.push(msg.0));
+    }
+    fn log(&self, build: &Build, stream: u64, line: &[u8]) {
+        let log = Pb::default()
+            .string(1, &self.digest)
+            .message(2, &now())
+            .uint(3, stream)
+            .bytes(4, line);
+        let msg = Pb::default().message(3, &log);
+        build.update(|p| p.status.push(msg.0));
+    }
+    fn done(self, build: &Build, error: &str) {
+        self.say(build, Some(now()), error);
+    }
+}
+
+// --- the session: asking the client for its files ----------------------------
+
+const STAT: u64 = 0;
+const REQ: u64 = 1;
+const DATA: u64 = 2;
+const FIN: u64 = 3;
+const ERR: u64 = 4;
+
+/// Go's `os.FileMode` bits that say a file is not a regular one.
+const MODE_DIR: u64 = 1 << 31;
+const MODE_SYMLINK: u64 = 1 << 27;
+const MODE_TYPE: u64 = MODE_DIR | MODE_SYMLINK | 1 << 26 | 1 << 25 | 1 << 24 | 1 << 21 | 1 << 19;
+
+/// A name the client gave for a file, as a path under `root` and
+/// nowhere else.
+fn under(root: &Path, name: &str) -> io::Result<PathBuf> {
+    let p = Path::new(name);
+    if name.is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
+        return Err(io::Error::other(format!(
+            "{name:?} is not a path inside the build context"
+        )));
+    }
+    Ok(root.join(p))
+}
+
+/// Fetch one of the directories a client offers - `context`, or
+/// `dockerfile` - into `dest`. This is the receiving half of fsutil's
+/// protocol: the sender walks the directory and describes every entry,
+/// then sends the contents of each file that is asked for by number.
+fn fetch(session: &h2::Client, dir: &str, only: Option<&str>, dest: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut meta = vec![("dir-name", dir)];
+    if let Some(name) = only {
+        meta.push(("followpaths", name));
+    }
+    let mut call = session.call("/moby.filesync.v1.FileSync/DiffCopy", &meta)?;
+    let gone = || io::Error::other("the client stopped sending the build context");
+    // The walk: one STAT an entry, numbered in the order they come,
+    // and an empty one to say that is all.
+    let mut files: Vec<(u64, PathBuf, u32)> = Vec::new();
+    let mut id = 0u64;
+    loop {
+        let msg = call.recv_message()?.ok_or_else(gone)?;
+        let packet = fields(&msg).ok_or_else(gone)?;
+        let kind = packet
+            .iter()
+            .find_map(|(f, v)| match (f, v) {
+                (1, Field::Int(k)) => Some(*k),
+                _ => None,
+            })
+            .unwrap_or(STAT);
+        if kind == ERR {
+            return Err(io::Error::other(string_of(&packet, 4)));
+        }
+        if kind != STAT {
+            return Err(gone());
+        }
+        let Some(stat) = packet.iter().find_map(|(f, v)| match (f, v) {
+            (2, Field::Bytes(s)) => fields(s),
+            _ => None,
+        }) else {
+            break;
+        };
+        let int = |field: u32| {
+            stat.iter()
+                .find_map(|(f, v)| match (f, v) {
+                    (f, Field::Int(n)) if *f == field => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(0)
+        };
+        let path = under(dest, &string_of(&stat, 1))?;
+        let mode = int(2);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if mode & MODE_DIR != 0 {
+            std::fs::create_dir_all(&path)?;
+        } else if mode & MODE_SYMLINK != 0 {
+            // Kept as written: the builder resolves a context's links
+            // inside the context, as it does for any context.
+            let _ = std::fs::remove_file(&path);
+            std::os::unix::fs::symlink(string_of(&stat, 7), &path)?;
+        } else if mode & MODE_TYPE == 0 {
+            files.push((id, path, (mode & 0o777) as u32));
+        }
+        id += 1;
+    }
+    // The contents, one file at a time: asked for, written as it
+    // arrives, ended by a DATA with nothing in it.
+    let mut total = 0u64;
+    for (id, path, mode) in files {
+        call.send_message(&Pb::default().uint(1, REQ).uint(3, id).0)?;
+        let mut out = std::fs::File::create(&path)?;
+        loop {
+            let msg = call.recv_message()?.ok_or_else(gone)?;
+            let packet = fields(&msg).ok_or_else(gone)?;
+            match packet.first() {
+                Some((1, Field::Int(DATA))) => {}
+                Some((1, Field::Int(ERR))) => return Err(io::Error::other(string_of(&packet, 4))),
+                _ => return Err(gone()),
+            }
+            let data = packet.iter().find_map(|(f, v)| match (f, v) {
+                (4, Field::Bytes(d)) => Some(*d),
+                _ => None,
+            });
+            match data.filter(|d| !d.is_empty()) {
+                Some(d) => {
+                    out.write_all(d)?;
+                    total += d.len() as u64;
+                }
+                None => break,
+            }
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode | 0o600))?;
+    }
+    call.send_message(&Pb::default().uint(1, FIN).0)?;
+    // The sender's own FIN, and then the end of the call.
+    while call.recv_message()?.is_some() {}
+    let _ = call.close_send();
+    Ok(total)
+}
+
+// --- the build ---------------------------------------------------------------
+
+/// What the server needs to run its own builder.
+#[derive(Clone)]
+pub(crate) struct Engine {
+    pub exe: PathBuf,
+    pub root_arg: Option<String>,
+}
+
+/// Run the Dockerfile frontend for a build: fetch what the client has,
+/// build it, and say how it went. `Err` is a message for the client.
+fn run_frontend(
+    engine: &Engine,
+    build: &Build,
+    reference: &str,
+    options: &[(String, String)],
+) -> Result<Vec<(String, String)>, String> {
+    let option = |k: &str| {
+        options
+            .iter()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.as_str())
+    };
+    // What this builder cannot do is said, not half-done.
+    for (key, why) in [
+        ("context", "a context that is not a local directory"),
+        ("cache-from", "importing a build cache"),
+        ("cache-imports", "importing a build cache"),
+    ] {
+        if option(key).is_some_and(|v| !v.is_empty()) {
+            return Err(format!(
+                "rustainer's builder does not support {why} through BuildKit's protocol"
+            ));
+        }
+    }
+    let host = match std::env::consts::ARCH {
+        "x86_64" => "linux/amd64",
+        "aarch64" => "linux/arm64",
+        _ => "",
+    };
+    if let Some(p) = option("platform").filter(|p| !p.is_empty() && !p.starts_with(host)) {
+        return Err(format!(
+            "rustainer's builder builds for this machine ({host}), not for {p}"
+        ));
+    }
+    let asked = build
+        .wait(Duration::from_secs(30), |p| p.asked.clone())
+        .ok_or("the build was never started")?;
+    let session = (0..100)
+        .find_map(|_| {
+            let found = sessions()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&asked.session)
+                .cloned();
+            if found.is_none() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            found
+        })
+        .ok_or("the client offered no session to read the build context from")?;
+
+    let mut random = [0u8; 8];
+    let _ = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| io::Read::read_exact(&mut f, &mut random));
+    let scratch = std::env::temp_dir().join(format!(
+        "rustainer-buildkit-{}",
+        random
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    ));
+    // Removed however this function is left.
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _gone = Gone(scratch.clone());
+    let (dockerfiles, context) = (scratch.join("dockerfile"), scratch.join("context"));
+    for d in [&dockerfiles, &context] {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+
+    let filename = option("filename")
+        .filter(|f| !f.is_empty())
+        .unwrap_or("Dockerfile");
+    let v = Vertex::start(
+        build,
+        &format!("[internal] load build definition from {filename}"),
+    );
+    let got = fetch(&session, "dockerfile", Some(filename), &dockerfiles);
+    v.done(
+        build,
+        got.as_ref()
+            .err()
+            .map(ToString::to_string)
+            .as_deref()
+            .unwrap_or(""),
+    );
+    got.map_err(|e| format!("reading the Dockerfile: {e}"))?;
+    let dockerfile = under(&dockerfiles, filename).map_err(|e| e.to_string())?;
+    if !dockerfile.is_file() {
+        return Err(format!(
+            "failed to read dockerfile: open {filename}: no such file or directory"
+        ));
+    }
+
+    let v = Vertex::start(build, "[internal] load build context");
+    let got = fetch(&session, "context", None, &context);
+    v.done(
+        build,
+        got.as_ref()
+            .err()
+            .map(ToString::to_string)
+            .as_deref()
+            .unwrap_or(""),
+    );
+    got.map_err(|e| format!("reading the build context: {e}"))?;
+
+    // No name asked for: the image still has to be findable afterwards.
+    let name = match asked.name.split(',').next().filter(|n| !n.is_empty()) {
+        Some(n) => n.to_owned(),
+        None => format!("buildx-{}:latest", reference.to_ascii_lowercase()),
+    };
+    let mut cmd = std::process::Command::new(&engine.exe);
+    if let Some(root) = &engine.root_arg {
+        cmd.arg("--root").arg(root);
+    }
+    cmd.arg("build")
+        .arg("-t")
+        .arg(&name)
+        .arg("-f")
+        .arg(&dockerfile);
+    for (k, v) in options {
+        if let Some(arg) = k.strip_prefix("build-arg:") {
+            cmd.arg("--build-arg").arg(format!("{arg}={v}"));
+        }
+    }
+    if let Some(t) = option("target").filter(|t| !t.is_empty()) {
+        cmd.arg("--target").arg(t);
+    }
+    if option("no-cache").is_some() {
+        cmd.arg("--no-cache");
+    }
+    if let Some(n) = option("force-network-mode").filter(|n| !n.is_empty()) {
+        cmd.arg("--network").arg(n);
+    }
+    cmd.arg(&context);
+
+    let v = Vertex::start(build, &format!("[rustainer] build {name}"));
+    // One pipe for both outputs, so the lines keep their order.
+    let (reader, writer) = io::pipe().map_err(|e| e.to_string())?;
+    let spawned = writer.try_clone().and_then(|err| {
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(writer)
+            .stderr(err)
+            .spawn()
+    });
+    // This process's copies of the writing end, or the reading never ends.
+    drop(cmd);
+    let mut child = match spawned {
+        Ok(c) => c,
+        Err(e) => {
+            v.done(build, &e.to_string());
+            return Err(format!("starting the builder: {e}"));
+        }
+    };
+    let mut last = String::new();
+    let mut lines = io::BufReader::new(reader);
+    let mut line = Vec::new();
+    while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        v.log(build, 1, &line);
+        let said = String::from_utf8_lossy(&line).trim().to_owned();
+        if !said.is_empty() {
+            last = said;
+        }
+        line.clear();
+    }
+    let ok = child.wait().is_ok_and(|s| s.success());
+    if !ok {
+        v.done(build, &last);
+        return Err(last);
+    }
+    v.done(build, "");
+    let digest = rustainer_image::Store::new(rustainer_image::Store::default_root())
+        .local(&name)
+        .map(|i| i.digest)
+        .unwrap_or_default();
+    Ok(vec![
+        ("containerimage.config.digest".to_owned(), digest.clone()),
+        ("containerimage.digest".to_owned(), digest),
+        ("image.name".to_owned(), name),
+    ])
+}
+
+// --- the services --------------------------------------------------------------
+
+fn worker() -> Pb {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    Pb::default()
+        .string(1, "rustainer")
+        .message(3, &Pb::default().string(1, arch).string(2, "linux"))
+        .message(5, &version())
+}
+
+fn version() -> Pb {
+    Pb::default()
+        .string(1, "github.com/MansurPro/rustainer")
+        .string(2, env!("CARGO_PKG_VERSION"))
+}
+
+/// Answer with one message and a clean status.
+fn reply(stream: &mut Stream, message: &Pb) -> io::Result<()> {
+    stream.respond()?;
+    stream.send_message(&message.0)?;
+    stream.finish(0, "")
+}
+
+/// Answer with a status and nothing else.
+fn refuse(stream: &mut Stream, status: u32, message: &str) -> io::Result<()> {
+    let status = status.to_string();
+    stream.send_headers(
+        &[
+            (":status", "200"),
+            ("content-type", "application/grpc"),
+            ("grpc-status", &status),
+            ("grpc-message", message),
+        ],
+        true,
+    )
+}
+
+const UNKNOWN: u32 = 2;
+const UNIMPLEMENTED: u32 = 12;
+
+fn call(engine: &Engine, headers: &Headers, stream: &mut Stream) -> io::Result<()> {
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or("", |(_, v)| v.as_str())
+    };
+    let path = header(":path").to_owned();
+    // Every method here takes one message.
+    let request = stream.recv_message()?.unwrap_or_default();
+    let Some(request) = fields(&request) else {
+        return refuse(stream, UNKNOWN, "not a protobuf message");
+    };
+    match path.as_str() {
+        "/moby.buildkit.v1.Control/ListWorkers" => {
+            reply(stream, &Pb::default().message(1, &worker()))
+        }
+        "/moby.buildkit.v1.Control/Info" => reply(stream, &Pb::default().message(1, &version())),
+        "/moby.buildkit.v1.Control/Status" => {
+            let build = build_for(&string_of(&request, 1));
+            stream.respond()?;
+            let mut sent = 0;
+            loop {
+                let next = build.wait(BUILD_LIMIT, |p| {
+                    let fresh: Vec<Vec<u8>> = p.status[sent..].to_vec();
+                    (!fresh.is_empty() || p.finished).then_some((fresh, p.finished))
+                });
+                let Some((fresh, finished)) = next else {
+                    break;
+                };
+                sent += fresh.len();
+                for message in &fresh {
+                    stream.send_message(message)?;
+                }
+                if finished && fresh.is_empty() {
+                    break;
+                }
+            }
+            stream.finish(0, "")
+        }
+        "/moby.buildkit.v1.Control/Solve" => {
+            let reference = string_of(&request, 1);
+            let build = build_for(&reference);
+            // The name is an attribute of the exporter: in the list of
+            // exporters, or in the single one older clients send.
+            let mut name = map_of(&request, 4)
+                .into_iter()
+                .find(|(k, _)| k == "name")
+                .map(|(_, v)| v)
+                .unwrap_or_default();
+            for (f, v) in &request {
+                if let (13, Field::Bytes(exporter)) = (f, v)
+                    && let Some(exporter) = fields(exporter)
+                    && let Some((_, n)) =
+                        map_of(&exporter, 2).into_iter().find(|(k, _)| k == "name")
+                {
+                    name = n;
+                }
+            }
+            build.update(|p| {
+                p.asked = Some(Asked {
+                    session: string_of(&request, 5),
+                    name,
+                });
+            });
+            // The client runs the frontend through `LLBBridge` and says
+            // when it is done; a build that names a frontend here wants
+            // it run without being asked again.
+            let frontend = string_of(&request, 6);
+            if !frontend.is_empty() {
+                let built = match frontend.as_str() {
+                    "dockerfile.v0" => {
+                        run_frontend(engine, &build, &reference, &map_of(&request, 7))
+                    }
+                    other => Err(format!("rustainer's builder has no frontend {other:?}")),
+                };
+                build.update(|p| {
+                    p.built = Some(built);
+                    p.returned = true;
+                });
+            }
+            let outcome = build.wait(BUILD_LIMIT, |p| p.returned.then(|| p.built.take()));
+            build.update(|p| p.finished = true);
+            builds()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&reference);
+            match outcome {
+                Some(Some(Err(why))) => refuse(stream, UNKNOWN, &why),
+                Some(done) => {
+                    let mut answer = Pb::default();
+                    for (k, v) in done.and_then(Result::ok).unwrap_or_default() {
+                        answer = answer.entry(1, &k, &v);
+                    }
+                    reply(stream, &answer)
+                }
+                None => refuse(stream, UNKNOWN, "the build did not finish"),
+            }
+        }
+        "/moby.buildkit.v1.frontend.LLBBridge/Ping" => {
+            let mut pong = Pb::default();
+            for (field, names) in [(1, buildkit_caps::FRONTEND), (2, buildkit_caps::LLB)] {
+                for name in names {
+                    pong = pong.message(field, &Pb::default().string(1, name).uint(2, 1));
+                }
+            }
+            reply(stream, &pong.message(3, &worker()))
+        }
+        "/moby.buildkit.v1.frontend.LLBBridge/Solve" => {
+            let reference = header("buildkit-controlapi-buildid").to_owned();
+            let build = build_for(&reference);
+            let frontend = string_of(&request, 2);
+            let built = match frontend.as_str() {
+                "dockerfile.v0" => run_frontend(engine, &build, &reference, &map_of(&request, 3)),
+                "" => Err(
+                    "rustainer's builder runs Dockerfiles, not BuildKit build graphs".to_owned(),
+                ),
+                other => Err(format!("rustainer's builder has no frontend {other:?}")),
+            };
+            let failed = built.as_ref().err().cloned();
+            build.update(|p| p.built = Some(built));
+            match failed {
+                Some(why) => refuse(stream, UNKNOWN, &why),
+                // A result is a reference the client hands straight
+                // back in `Return`; there is one, so one name will do.
+                None => reply(
+                    stream,
+                    &Pb::default().message(
+                        3,
+                        &Pb::default().message(3, &Pb::default().string(1, "rustainer-result")),
+                    ),
+                ),
+            }
+        }
+        "/moby.buildkit.v1.frontend.LLBBridge/Return" => {
+            let build = build_for(header("buildkit-controlapi-buildid"));
+            // An error here is the client's own: its frontend call
+            // failed, and it is passing that on.
+            let theirs = request.iter().find_map(|(f, v)| match (f, v) {
+                (2, Field::Bytes(status)) => fields(status).map(|s| string_of(&s, 2)),
+                _ => None,
+            });
+            build.update(|p| {
+                if let Some(why) = theirs.filter(|w| !w.is_empty())
+                    && !matches!(p.built, Some(Err(_)))
+                {
+                    p.built = Some(Err(why));
+                }
+                p.returned = true;
+            });
+            reply(stream, &Pb::default())
+        }
+        other => refuse(
+            stream,
+            UNIMPLEMENTED,
+            &format!("{other} is not implemented by rustainer's BuildKit API"),
+        ),
+    }
+}
+
+/// `POST /grpc`, after the 101: be BuildKit's control API on `stream`
+/// until the client hangs up.
+pub(crate) fn serve(stream: &TcpStream, engine: Engine) -> io::Result<()> {
+    h2::serve(stream, move |headers, mut stream| {
+        let _ = call(&engine, &headers, &mut stream);
+    })
+}
+
+/// `POST /session`, after the 101: the client is now the server. Keep
+/// its connection where a build can find it, for as long as it lasts.
+pub(crate) fn session(stream: &TcpStream, id: &str) -> io::Result<()> {
+    let client = Arc::new(h2::Client::start(stream)?);
+    sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(id.to_owned(), Arc::clone(&client));
+    client.wait();
+    sessions()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_message_written_is_the_message_read() {
+        let m = Pb::default()
+            .string(1, "ref")
+            .uint(3, 300)
+            .entry(7, "build-arg:WHO", "x")
+            .entry(7, "filename", "Dockerfile")
+            .message(13, &Pb::default().string(1, "moby").entry(2, "name", "a:1"));
+        let f = fields(&m.0).unwrap();
+        assert_eq!(string_of(&f, 1), "ref");
+        assert!(matches!(f[1], (3, Field::Int(300))));
+        assert_eq!(
+            map_of(&f, 7),
+            [
+                ("build-arg:WHO".to_owned(), "x".to_owned()),
+                ("filename".to_owned(), "Dockerfile".to_owned())
+            ]
+        );
+        // Truncated, or with a length that runs off the end: not a message.
+        assert!(fields(&m.0[..m.0.len() - 1]).is_none());
+        assert!(fields(&[0x0a, 0x7f, 0x01]).is_none());
+        assert!(fields(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_name_from_the_client_stays_inside_the_context() {
+        let root = Path::new("/ctx");
+        assert_eq!(under(root, "sub/file").unwrap(), Path::new("/ctx/sub/file"));
+        for bad in ["", "/etc/passwd", "../x", "a/../../x", "./a"] {
+            assert!(under(root, bad).is_err(), "{bad}");
+        }
+    }
+}

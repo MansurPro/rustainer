@@ -202,6 +202,16 @@ echo "4. Building"
 BUILT=$(DOCKER_BUILDKIT=0 COMPOSE build built 2>&1)
 contains "docker compose build builds the service's image here" "$BUILT" "Successfully tagged"
 check "and docker compose run runs it" "$(DOCKER_BUILDKIT=0 COMPOSE run --rm built 2>/dev/null)" "built by compose"
+# And the way Compose builds when nothing tells it otherwise: through
+# buildx, in BuildKit's protocol.
+if "$DOCKER" buildx version >/dev/null 2>&1; then
+    printf 'FROM %s\nRUN echo "built through buildkit" > /built\n' "$IMG" > "$SCRATCH/proj/Dockerfile"
+    COMPOSE build built >/dev/null 2>&1
+    check "docker compose build with nothing set builds here too" "$?" "0"
+    check "and what it built is what runs" "$(COMPOSE run --rm built 2>/dev/null)" "built through buildkit"
+else
+    skip "compose build through BuildKit: this docker CLI has no buildx plugin"
+fi
 
 echo
 echo "5. Down"

@@ -197,6 +197,48 @@ check ".dockerignore is honoured" \
 echo "FROM $IMG" > "$SCRATCH/ctx/Dockerfile"; echo "RUN exit 9" >> "$SCRATCH/ctx/Dockerfile"
 DOCKER_BUILDKIT=0 D build --network none -t apibroken:1 "$SCRATCH/ctx" >/dev/null 2>&1
 check "a build that fails is a docker build that fails" "$([ $? -ne 0 ] && echo failed)" "failed"
+# What `docker build` does when nothing tells it otherwise, since it
+# became `docker buildx build`: no tar, but BuildKit's own protocol -
+# gRPC over HTTP/2 on two connections, one of them reversed so that
+# this server asks the client for the context a file at a time.
+if "$DOCKER" buildx version >/dev/null 2>&1; then
+    cat > "$SCRATCH/ctx/Dockerfile" <<EOF
+FROM $IMG AS base
+ARG WHO=nobody
+COPY . /ctx
+RUN echo "built for \$WHO" > /who && echo "seen in the log"
+FROM base AS extra
+RUN echo extra > /extra
+FROM base
+CMD ["cat", "/who", "/ctx/sub/file"]
+EOF
+    dd if=/dev/urandom of="$SCRATCH/ctx/sub/large" bs=1M count=3 2>/dev/null
+    BK=$(timeout -s KILL 120 "$DOCKER" build --network none --build-arg WHO=buildkit -t bkbuilt:1 "$SCRATCH/ctx" 2>&1)
+    check "docker build with nothing set - BuildKit's protocol - builds here too" \
+        "$(D run --rm --network none bkbuilt:1 2>/dev/null | tr '\n' ' ')" "built for buildkit from the context "
+    contains "its progress is this engine's own build" "$BK" "[rustainer] build bkbuilt:1"
+    contains "with what the steps printed" "$BK" "seen in the log"
+    check "a context larger than one window arrives whole" \
+        "$(D run --rm --network none bkbuilt:1 sh -c 'sha256sum < /ctx/sub/large' 2>/dev/null | cut -c1-32)" \
+        "$(sha256sum < "$SCRATCH/ctx/sub/large" | cut -c1-32)"
+    check ".dockerignore is honoured that way too" \
+        "$(D run --rm --network none bkbuilt:1 sh -c 'test -e /ctx/secret.txt && echo there || echo absent' 2>/dev/null)" "absent"
+    mkdir -p "$SCRATCH/elsewhere"; cp "$SCRATCH/ctx/Dockerfile" "$SCRATCH/elsewhere/Other.dockerfile"
+    timeout -s KILL 120 "$DOCKER" build --network none -f "$SCRATCH/elsewhere/Other.dockerfile" --target extra -t bkbuilt:2 "$SCRATCH/ctx" >/dev/null 2>&1
+    check "-f outside the context and --target are honoured" "$(D run --rm --network none bkbuilt:2 cat /extra 2>&1)" "extra"
+    contains "a build with no name still says what it made" \
+        "$(timeout -s KILL 120 "$DOCKER" build --network none -q "$SCRATCH/ctx" 2>&1)" "sha256:"
+    printf 'FROM %s\nRUN echo about-to-fail && exit 9\n' "$IMG" > "$SCRATCH/ctx/Dockerfile"
+    BAD=$(timeout -s KILL 120 "$DOCKER" build --network none -t bkbroken:1 "$SCRATCH/ctx" 2>&1); RC=$?
+    check "a build that fails is a docker build that fails" "$([ "$RC" -ne 0 ] && echo failed)" "failed"
+    contains "and says which step, and with what" "$BAD" "exit status 9"
+    contains "a Dockerfile that is not there is said to be not there" \
+        "$(timeout -s KILL 60 "$DOCKER" build --network none -f "$SCRATCH/ctx/nosuch" -t bkbroken:2 "$SCRATCH/ctx" 2>&1)" "no such file"
+    check "nothing of the fetched contexts is left behind" "$(ls "${TMPDIR:-/tmp}" | grep -c rustainer-buildkit)" "0"
+    rm -f "$SCRATCH/ctx/sub/large"
+else
+    skip "BuildKit assertions: this docker CLI has no buildx plugin"
+fi
 D run -d --name web2 --network none "$IMG" sleep 300 >/dev/null 2>&1
 check "a session outlasts the limit on how long a request may take" \
     "$( (sleep 33; echo late) | timeout -s KILL 90 "$DOCKER" exec -i web2 cat 2>&1)" "late"
