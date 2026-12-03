@@ -115,6 +115,27 @@ tar -cf "$SCRATCH/bad.tar" -C "$SCRATCH/bad" .
 "$B" rmi snap:1 >/dev/null 2>&1
 contains "a blob that is not what its name says is refused" "$("$B" load -i "$SCRATCH/bad.tar" 2>&1)" "not what its name says"
 check "and nothing of it is tagged" "$("$B" images 2>&1 | grep -c snap)" "0"
+# The archive Docker wrote before version 25: a manifest.json, a config
+# file and a plain tar a layer, with no digests anywhere. Made here
+# from the layout, since no such Docker is at hand.
+OLD="$SCRATCH/old"; mkdir -p "$OLD"
+CFG=$(sed 's/.*"Config":"\([^"]*\)".*/\1/' "$SCRATCH/bad/manifest.json")
+cp "$SCRATCH/bad/$CFG" "$OLD/config.json"
+N=0; LAYERS=""
+for L in $(sed 's/.*"Layers":\[\([^]]*\)\].*/\1/' "$SCRATCH/bad/manifest.json" | tr -d '"' | tr ',' ' '); do
+    N=$((N + 1)); mkdir -p "$OLD/l$N"
+    tar -xOf "$AR" "$L" | gzip -dc > "$OLD/l$N/layer.tar" 2>/dev/null
+    LAYERS="$LAYERS${LAYERS:+,}\"l$N/layer.tar\""
+done
+echo "[{\"Config\":\"config.json\",\"RepoTags\":[\"oldstyle:1\"],\"Layers\":[$LAYERS]}]" > "$OLD/manifest.json"
+tar -cf "$SCRATCH/old.tar" -C "$OLD" .
+contains "an archive in Docker's older format loads too" "$("$B" load -i "$SCRATCH/old.tar" 2>&1)" "oldstyle"
+check "and runs" "$(R oldstyle:1 cat /made)" "made"
+echo "tampered" >> "$OLD/l$N/layer.tar"; tar -cf "$SCRATCH/old-bad.tar" -C "$OLD" .
+"$B" rmi oldstyle:1 >/dev/null 2>&1
+DESC="one whose layer is not what its config says is refused"; refused "$B" load -i "$SCRATCH/old-bad.tar"
+sed -i 's#"config.json"#"../../etc/hostname"#' "$OLD/manifest.json"; tar -cf "$SCRATCH/old-escape.tar" -C "$OLD" .
+contains "and one that names a file outside itself" "$("$B" load -i "$SCRATCH/old-escape.tar" 2>&1)" "not a path inside the archive"
 echo "not a tar" > "$SCRATCH/junk"
 DESC="a file that is no archive is refused"; refused "$B" load -i "$SCRATCH/junk"
 "$B" load -i "$AR" >/dev/null 2>&1
