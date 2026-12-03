@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use crate::{build, cdi, compose, cp, stack, subids};
+use crate::{archive, build, cdi, compose, cp, stack, subids};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -167,6 +167,13 @@ enum Command {
     Network(NetworkCmd),
     /// Show what the engine has done: starts, exits, restarts, pulls.
     Events(EventsArgs),
+    /// Write images to a tar archive that `load`, or Docker, can read.
+    Save(archive::SaveArgs),
+    /// Take in the images of an archive from `save`, or from Docker.
+    Load(archive::LoadArgs),
+    /// Make an image of a container: what it has written becomes one
+    /// more layer on the image it was started from.
+    Commit(archive::CommitArgs),
     /// Freeze every process in a running container where it stands.
     Pause { id: String },
     /// Let a paused container run again.
@@ -1479,6 +1486,9 @@ fn real_main() -> Result<ExitCode> {
         Command::Network(a) => cmd_network(&paths, a),
         Command::Events(a) => cmd_events(&paths, a),
         Command::Serve(a) => cmd_serve(cli_root.clone(), a),
+        Command::Save(a) => archive::cmd_save(a),
+        Command::Load(a) => archive::cmd_load(a),
+        Command::Commit(a) => archive::cmd_commit(&paths, a),
         Command::Pause { id } => cmd_pause(&paths, &id, true),
         Command::Unpause { id } => cmd_pause(&paths, &id, false),
         Command::Cp(a) => cp::cmd_cp(&paths, cli_root.as_deref(), a),
