@@ -253,6 +253,161 @@ fn docker_event(e: &Value) -> Value {
     })
 }
 
+/// Docker's `filters` query, in both spellings clients send:
+/// `{"label":["a=b"]}` and the older `{"label":{"a=b":true}}`.
+fn filters(req: &http::Request) -> BTreeMap<String, Vec<String>> {
+    let v: Value = req
+        .param("filters")
+        .and_then(|f| serde_json::from_str(&f).ok())
+        .unwrap_or(Value::Null);
+    let mut out = BTreeMap::new();
+    for (k, vals) in v.as_object().into_iter().flatten() {
+        let list: Vec<String> = match vals {
+            Value::Array(a) => a
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_owned))
+                .collect(),
+            Value::Object(o) => o.keys().cloned().collect(),
+            _ => Vec::new(),
+        };
+        out.insert(k.clone(), list);
+    }
+    out
+}
+
+/// Whether `labels` has what a `label` filter asks: `key`, or `key=value`.
+fn has_label(labels: &Value, want: &str) -> bool {
+    match want.split_once('=') {
+        Some((k, v)) => labels[k].as_str() == Some(v),
+        None => labels.get(want).is_some(),
+    }
+}
+
+/// One filter: its name, and whether an item passes for one value of it.
+type Test = (&'static str, fn(&Value, &str) -> bool);
+
+/// Keep what every filter allows. Within one filter any value will do,
+/// except labels, where every one asked for must be there; across
+/// filters all must hold. Those are Docker's rules, and a client that
+/// asks for `project=p` and `service=web` means both. A filter this
+/// does not know is refused rather than ignored: ignoring one answers
+/// with more than was asked for, and the next call may be a removal.
+fn keep(
+    items: Vec<Value>,
+    filters: &BTreeMap<String, Vec<String>>,
+    known: &[Test],
+) -> Result<Vec<Value>, String> {
+    for k in filters.keys() {
+        if !known.iter().any(|(name, _)| name == k) {
+            return Err(format!("invalid filter '{k}'"));
+        }
+    }
+    Ok(items
+        .into_iter()
+        .filter(|item| {
+            known.iter().all(|(name, test)| {
+                filters.get(*name).is_none_or(|vals| match *name {
+                    "label" => vals.iter().all(|v| test(item, v)),
+                    _ => vals.is_empty() || vals.iter().any(|v| test(item, v)),
+                })
+            })
+        })
+        .collect())
+}
+
+/// A name filter is a regular expression in Docker. The ones clients
+/// send are a name, sometimes anchored: `^/name$`.
+// ponytail: anchors and substrings only; a regex crate if anyone sends more.
+fn name_matches(name: &str, want: &str) -> bool {
+    let name = name.trim_start_matches('/');
+    let core = want.trim_start_matches('^').trim_end_matches('$');
+    let core = core.trim_start_matches('/');
+    match (want.starts_with('^'), want.ends_with('$')) {
+        (true, true) => name == core,
+        (true, false) => name.starts_with(core),
+        (false, true) => name.ends_with(core),
+        (false, false) => name.contains(core),
+    }
+}
+
+const BY_LABEL: Test = ("label", |i, v| has_label(&i["Labels"], v));
+
+/// What a note asked to have mounted, as Docker lists mounts. A source
+/// that is not a path is a volume's name.
+fn mounts_of(note: Option<&Value>) -> Value {
+    let Some(note) = note else {
+        return json!([]);
+    };
+    let host = &note["HostConfig"];
+    let mut out = Vec::new();
+    let mut add = |src: &str, dst: &str, rw: bool| {
+        out.push(if src.starts_with('/') {
+            json!({ "Type": "bind", "Source": src, "Destination": dst, "RW": rw })
+        } else {
+            json!({ "Type": "volume", "Name": src, "Source": src, "Driver": "local",
+                    "Destination": dst, "RW": rw })
+        });
+    };
+    for b in host["Binds"].as_array().into_iter().flatten() {
+        let mut parts = b.as_str().unwrap_or("").split(':');
+        if let (Some(src), Some(dst)) = (parts.next(), parts.next()) {
+            add(src, dst, parts.next() != Some("ro"));
+        }
+    }
+    for m in host["Mounts"].as_array().into_iter().flatten() {
+        if let (Some(src), Some(dst)) = (m["Source"].as_str(), m["Target"].as_str()) {
+            add(src, dst, m["ReadOnly"] != true);
+        }
+    }
+    Value::Array(out)
+}
+
+/// The network a container is on, by the name it was asked for.
+fn network_of(cfg: Option<&Config>, note: Option<&Value>) -> String {
+    cfg.and_then(|c| c.network.as_ref().map(|n| n.name.clone()))
+        .or_else(|| {
+            let mode = note?["HostConfig"]["NetworkMode"].as_str()?;
+            (!matches!(mode, "" | "default")).then(|| mode.to_owned())
+        })
+        .unwrap_or_else(|| "bridge".into())
+}
+
+/// A container's id as Docker's clients expect one: 64 hex digits, of
+/// which they show, and slice off, the first twelve. This engine's own
+/// id is the name. A container made through this API was given a
+/// random id in its note, which stays with it through a rename; one
+/// made at the command line has no note, and its id is its name
+/// spelled in hex.
+fn docker_id(name: &str, note: Option<&Value>) -> String {
+    if let Some(id) = note.and_then(|n| n["Id"].as_str()) {
+        return id.to_owned();
+    }
+    let hex: String = name.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("{hex:0<64}")
+}
+
+/// The labels of a note, or none.
+fn labels_of(note: Option<&Value>) -> Value {
+    note.map(|n| n["Labels"].clone())
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Where the last `n` lines of `bytes` begin.
+fn tail_start(bytes: &[u8], n: usize) -> usize {
+    if n == 0 {
+        return bytes.len();
+    }
+    // A final newline ends the last line; it does not start another.
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    body.iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, b)| **b == b'\n')
+        .nth(n - 1)
+        .map_or(0, |(i, _)| i + 1)
+}
+
 fn truthy(v: Option<String>) -> bool {
     matches!(v.as_deref(), Some("1" | "true" | "True"))
 }
@@ -304,8 +459,17 @@ impl Server {
             .filter(|(v, _)| v.split('.').all(|n| n.parse::<u32>().is_ok()))
             .map(|(_, rest)| rest);
         let path = versioned.unwrap_or(req.path.trim_start_matches('/'));
-        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        let mut parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
         let first = parts.first().copied().unwrap_or("");
+        // A container is asked for by name, by id, or by the start of
+        // its id. From here on it is its name.
+        let named = match parts.as_slice() {
+            ["containers", token, ..] => self.resolve(token),
+            _ => None,
+        };
+        if let Some(name) = &named {
+            parts[1] = name;
+        }
         let ours = [
             "_ping",
             "version",
@@ -332,8 +496,27 @@ impl Server {
             ("GET", ["version"]) => ok(stream, 200, &self.docker_version()),
             ("GET", ["info"]) => ok(stream, 200, &self.docker_info()),
             ("GET", ["containers", "json"]) => {
-                let all = truthy(req.param("all"));
-                ok(stream, 200, &Value::Array(self.docker_ps(all)))
+                let f = filters(req);
+                // Asking for a status is asking for the stopped ones too.
+                let all = truthy(req.param("all")) || f.contains_key("status");
+                let listed = keep(
+                    self.docker_ps(all),
+                    &f,
+                    &[
+                        BY_LABEL,
+                        ("name", |c, v| {
+                            name_matches(c["Names"][0].as_str().unwrap_or(""), v)
+                        }),
+                        ("id", |c, v| {
+                            c["Id"].as_str().is_some_and(|i| i.starts_with(v))
+                        }),
+                        ("status", |c, v| c["State"] == *v),
+                    ],
+                );
+                match listed {
+                    Ok(l) => ok(stream, 200, &Value::Array(l)),
+                    Err(e) => fail(stream, 400, &e),
+                }
             }
             ("POST", ["containers", "create"]) => self.docker_create(stream, req),
             ("POST", ["containers", id, "start"]) => self.docker_start(stream, id),
@@ -364,6 +547,37 @@ impl Server {
                 }
                 empty(stream, 200)
             }
+            ("POST", ["containers", id, "rename"]) => {
+                let new = req.param("name").unwrap_or_default();
+                let new = new.trim_start_matches('/');
+                if !is_name(new) || new.contains(['/', ':', '@']) {
+                    fail(stream, 400, &format!("not a valid container name: {new}"))
+                } else if self.paths.dir(new).exists() || self.note_path(new).exists() {
+                    fail(
+                        stream,
+                        409,
+                        &format!("the name \"/{new}\" is already in use"),
+                    )
+                } else if self.paths.dir(id).exists() {
+                    // ponytail: a started container's name is its id, in
+                    // its cgroup, its network lease and its peers' hosts
+                    // files. Renaming one is a migration; nothing has
+                    // asked for it yet.
+                    fail(
+                        stream,
+                        501,
+                        "rustainer renames a container only before it is started",
+                    )
+                } else if std::fs::rename(self.note_path(id), self.note_path(new)).is_ok() {
+                    empty(stream, 204)
+                } else {
+                    fail(stream, 404, &format!("No such container: {id}"))
+                }
+            }
+            ("GET", ["containers", id, "top"]) => match self.docker_top(id) {
+                Some(v) => ok(stream, 200, &v),
+                None => fail(stream, 409, &format!("container {id} is not running")),
+            },
             ("GET", ["containers", id, "logs"]) => {
                 let follow = truthy(req.param("follow"));
                 self.docker_follow(stream, req, id, follow)
@@ -380,7 +594,9 @@ impl Server {
                     stream,
                     200,
                     &json!({ "ID": id, "Running": false, "ExitCode": e["ExitCode"],
-                             "ContainerID": e["Container"] }),
+                             "ContainerID": e["Container"].as_str().map(|c| {
+                                 docker_id(c, self.read_note(c).as_ref())
+                             }) }),
                 ),
                 None => fail(stream, 404, &format!("No such exec instance: {id}")),
             },
@@ -401,7 +617,27 @@ impl Server {
                     _ => fail(stream, 404, &String::from_utf8_lossy(&err)),
                 }
             }
-            ("GET", ["networks"]) => ok(stream, 200, &Value::Array(self.docker_networks())),
+            ("GET", ["networks"]) => {
+                let listed = keep(
+                    self.docker_networks(),
+                    &filters(req),
+                    &[
+                        BY_LABEL,
+                        ("name", |n, v| {
+                            name_matches(n["Name"].as_str().unwrap_or(""), v)
+                        }),
+                        ("id", |n, v| {
+                            n["Id"].as_str().is_some_and(|i| i.starts_with(v))
+                        }),
+                        ("driver", |n, v| n["Driver"] == *v),
+                        ("scope", |n, v| n["Scope"] == *v),
+                    ],
+                );
+                match listed {
+                    Ok(l) => ok(stream, 200, &Value::Array(l)),
+                    Err(e) => fail(stream, 400, &e),
+                }
+            }
             ("GET", ["networks", name]) => {
                 match self
                     .docker_networks()
@@ -427,7 +663,10 @@ impl Server {
                 let (code, _, err) = self.capture(&args);
                 let err = String::from_utf8_lossy(&err);
                 match code {
-                    0 => ok(stream, 201, &json!({ "Id": name, "Warning": "" })),
+                    0 => {
+                        self.set_labels("network", name, &spec["Labels"]);
+                        ok(stream, 201, &json!({ "Id": name, "Warning": "" }))
+                    }
                     _ if err.contains("already exists") => fail(stream, 409, &err),
                     _ => fail(stream, 400, &err),
                 }
@@ -436,17 +675,32 @@ impl Server {
                 let (code, _, err) = self.capture(&["network", "rm", name]);
                 let err = String::from_utf8_lossy(&err);
                 match code {
-                    0 => empty(stream, 204),
+                    0 => {
+                        self.set_labels("network", name, &Value::Null);
+                        empty(stream, 204)
+                    }
                     _ if err.contains("no network") => fail(stream, 404, &err),
                     // Still in use: Docker's 403 for the same refusal.
                     _ => fail(stream, 403, &err),
                 }
             }
-            ("GET", ["volumes"]) => ok(
-                stream,
-                200,
-                &json!({ "Volumes": self.docker_volumes(), "Warnings": [] }),
-            ),
+            ("GET", ["volumes"]) => {
+                let listed = keep(
+                    self.docker_volumes(),
+                    &filters(req),
+                    &[
+                        BY_LABEL,
+                        ("name", |n, v| {
+                            name_matches(n["Name"].as_str().unwrap_or(""), v)
+                        }),
+                        ("driver", |n, v| n["Driver"] == *v),
+                    ],
+                );
+                match listed {
+                    Ok(l) => ok(stream, 200, &json!({ "Volumes": l, "Warnings": [] })),
+                    Err(e) => fail(stream, 400, &e),
+                }
+            }
             ("GET", ["volumes", name]) => {
                 match self
                     .docker_volumes()
@@ -481,6 +735,7 @@ impl Server {
                     return Some(ok(stream, 201, &v));
                 }
                 let (_, _, err) = self.capture(&["volume", "create", &name]);
+                self.set_labels("volume", &name, &spec["Labels"]);
                 match find(self) {
                     Some(v) => ok(stream, 201, &v),
                     None => fail(stream, 500, &String::from_utf8_lossy(&err)),
@@ -490,7 +745,10 @@ impl Server {
                 let (code, _, err) = self.capture(&["volume", "rm", name]);
                 let err = String::from_utf8_lossy(&err);
                 match code {
-                    0 => empty(stream, 204),
+                    0 => {
+                        self.set_labels("volume", name, &Value::Null);
+                        empty(stream, 204)
+                    }
                     _ if err.contains("no such volume") => fail(stream, 404, &err),
                     _ => fail(stream, 409, &err),
                 }
@@ -533,6 +791,55 @@ impl Server {
             })
             .collect();
         root.join(format!("{safe}.json"))
+    }
+
+    /// Labels of a network or a volume. The engine has no notion of
+    /// them, so they are kept beside the other notes, under a suffix no
+    /// container note has.
+    fn labels_path(&self, kind: &str, name: &str) -> PathBuf {
+        self.note_path(&format!("{kind}-{name}"))
+            .with_extension("labels")
+    }
+
+    fn set_labels(&self, kind: &str, name: &str, labels: &Value) {
+        let path = self.labels_path(kind, name);
+        if labels.as_object().is_some_and(|l| !l.is_empty()) {
+            let _ = std::fs::write(path, labels.to_string());
+        } else {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn labels(&self, kind: &str, name: &str) -> Value {
+        std::fs::read(self.labels_path(kind, name))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_else(|| json!({}))
+    }
+
+    /// The container a client means by `token`: a name, an id, or the
+    /// start of one id and no other.
+    fn resolve(&self, token: &str) -> Option<String> {
+        if self.paths.dir(token).exists() || self.note_path(token).exists() {
+            return Some(token.to_owned());
+        }
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let started = self.paths.list().unwrap_or_default();
+        let created = self.created_only(&started);
+        let mut found = started
+            .iter()
+            .map(|n| (n.clone(), docker_id(n, self.read_note(n).as_ref())))
+            .chain(
+                created
+                    .iter()
+                    .map(|(n, note)| (n.clone(), docker_id(n, Some(note)))),
+            )
+            .filter(|(_, id)| id.starts_with(token))
+            .map(|(n, _)| n);
+        let one = found.next()?;
+        found.next().is_none().then_some(one)
     }
 
     fn read_note(&self, name: &str) -> Option<Value> {
@@ -596,6 +903,7 @@ impl Server {
             }
             let cfg = Config::load(&self.paths, id).ok();
             let note = self.read_note(id);
+            let network = network_of(cfg.as_ref(), note.as_ref());
             let status = if running {
                 "Up".to_owned()
             } else {
@@ -605,7 +913,7 @@ impl Server {
                 format!("Exited ({code})")
             };
             out.push(json!({
-                "Id": id,
+                "Id": docker_id(id, note.as_ref()),
                 "Names": [format!("/{id}")],
                 "Image": note.as_ref().and_then(|n| n["Image"].as_str()).unwrap_or(""),
                 "ImageID": "",
@@ -617,18 +925,21 @@ impl Server {
                     "IP": "0.0.0.0", "PrivatePort": p.container_port,
                     "PublicPort": p.host_port, "Type": "tcp",
                 })).collect::<Vec<_>>()).unwrap_or_default(),
-                "Labels": {},
-                "Mounts": [],
-                "NetworkSettings": { "Networks": {} },
+                "Labels": labels_of(note.as_ref()),
+                "Mounts": mounts_of(note.as_ref()),
+                "NetworkSettings": { "Networks": { network.as_str(): { "NetworkID": network } } },
             }));
         }
         if all {
             for (id, note) in self.created_only(&ids) {
                 out.push(json!({
-                    "Id": id, "Names": [format!("/{id}")], "Image": note["Image"],
+                    "Id": docker_id(&id, Some(&note)),
+                    "Names": [format!("/{id}")], "Image": note["Image"],
                     "ImageID": "", "Command": "", "Created": note["CreatedAt"],
-                    "State": "created", "Status": "Created", "Ports": [], "Labels": {},
-                    "Mounts": [], "NetworkSettings": { "Networks": {} },
+                    "State": "created", "Status": "Created", "Ports": [],
+                    "Labels": labels_of(Some(&note)),
+                    "Mounts": mounts_of(Some(&note)),
+                    "NetworkSettings": { "Networks": {} },
                 }));
             }
         }
@@ -698,8 +1009,12 @@ impl Server {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         spec["CreatedAt"] = json!(now);
+        let mut b = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+        let long: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        spec["Id"] = json!(long);
         std::fs::write(self.note_path(&id), spec.to_string())?;
-        ok(stream, 201, &json!({ "Id": id, "Warnings": [] }))
+        ok(stream, 201, &json!({ "Id": long, "Warnings": [] }))
     }
 
     /// The note, as the arguments of the `run` it describes.
@@ -741,6 +1056,25 @@ impl Server {
                     None => flag("-p", format!("{host_port}:{container}")),
                 }
             }
+        }
+        // The names its network is to know it by: a Compose service is
+        // reached as `db`, not as `project-db-1`.
+        let mut aliases: Vec<&str> = Vec::new();
+        for end in spec["NetworkingConfig"]["EndpointsConfig"]
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.values())
+        {
+            for a in end["Aliases"].as_array().into_iter().flatten() {
+                if let Some(a) = a.as_str().filter(|a| *a != id && is_name(a))
+                    && !aliases.contains(&a)
+                {
+                    aliases.push(a);
+                }
+            }
+        }
+        for a in aliases {
+            flag("--network-alias", a.to_owned());
         }
         for b in strs(&host["Binds"]) {
             flag("-v", b);
@@ -1014,6 +1348,15 @@ impl Server {
             (2u8, self.paths.stderr_log(id)),
         ];
         let mut at = [0u64; 2];
+        // `--tail N`: start each stream N lines from its end.
+        // ponytail: per stream, so `--tail 5` can show five lines of
+        // each. The two logs carry no shared clock to interleave by.
+        if let Some(n) = req.param("tail").and_then(|t| t.parse::<usize>().ok()) {
+            for (i, (_, path)) in files.iter().enumerate() {
+                let bytes = std::fs::read(path).unwrap_or_default();
+                at[i] = tail_start(&bytes, n) as u64;
+            }
+        }
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             // Read the state BEFORE the files: an exit seen first and
@@ -1076,8 +1419,10 @@ impl Server {
             .as_ref()
             .and_then(|n| n["Image"].as_str())
             .unwrap_or("");
+        let network = network_of(cfg.as_ref(), note.as_ref());
+        let aliases = cfg.as_ref().map(|c| c.aliases.clone()).unwrap_or_default();
         Some(json!({
-            "Id": id,
+            "Id": docker_id(id, note.as_ref()),
             "Name": format!("/{id}"),
             "Created": rfc3339(created),
             "Path": command.first().cloned().unwrap_or_default(),
@@ -1104,15 +1449,59 @@ impl Server {
                 "Env": note.as_ref().map(|n| n["Env"].clone()).unwrap_or(json!([])),
                 "Hostname": st.as_ref().and_then(|s| s.hostname.clone()).unwrap_or_default(),
                 "Tty": false,
-                "Labels": {},
+                "Labels": labels_of(note.as_ref()),
             },
             "HostConfig": note.as_ref().map(|n| n["HostConfig"].clone()).unwrap_or(json!({})),
             "NetworkSettings": {
                 "IPAddress": ip,
                 "Ports": {},
-                "Networks": { "bridge": { "IPAddress": ip } },
+                "Networks": {
+                    network.as_str(): { "NetworkID": network, "IPAddress": ip, "Aliases": aliases },
+                },
             },
-            "Mounts": [],
+            "Mounts": mounts_of(note.as_ref()),
+        }))
+    }
+
+    /// `docker top`: what runs in the container, read from `/proc` by
+    /// asking which processes share its init's PID namespace.
+    fn docker_top(&self, id: &str) -> Option<Value> {
+        let st = State::load(&self.paths, id).ok()?;
+        if !matches!(st.observed_status(), Status::Running | Status::Created) {
+            return None;
+        }
+        let ns = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/pid")).ok();
+        let theirs = ns(&st.init_pid?.to_string())?;
+        let mut rows: Vec<(u32, Value)> = Vec::new();
+        for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            if ns(&name).as_ref() != Some(&theirs) {
+                continue;
+            }
+            let status =
+                std::fs::read_to_string(format!("/proc/{name}/status")).unwrap_or_default();
+            let field = |key: &str| {
+                status
+                    .lines()
+                    .find_map(|l| l.strip_prefix(key))
+                    .and_then(|v| v.split_whitespace().next())
+                    .unwrap_or("?")
+                    .to_owned()
+            };
+            let cmd = std::fs::read(format!("/proc/{name}/cmdline")).unwrap_or_default();
+            let cmd = String::from_utf8_lossy(&cmd).replace('\0', " ");
+            rows.push((
+                pid,
+                json!([field("Uid:"), name, field("PPid:"), cmd.trim_end()]),
+            ));
+        }
+        rows.sort_by_key(|(pid, _)| *pid);
+        Some(json!({
+            "Titles": ["UID", "PID", "PPID", "CMD"],
+            "Processes": rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
         }))
     }
 
@@ -1211,14 +1600,29 @@ impl Server {
     /// `docker events`: this engine's own event log, followed, each line
     /// put into Docker's words. From now on unless `since` says
     /// otherwise; until the client leaves or `until` passes.
-    // ponytail: `--filter` is not applied here; every event is sent.
-    // Filter on the wire when a tool depends on the server doing it.
     fn docker_events(&self, stream: &mut TcpStream, req: &http::Request) -> std::io::Result<()> {
         let secs = |k| {
             req.param(k)
                 .and_then(|v| v.split('.').next().and_then(|s| s.parse::<u64>().ok()))
         };
         let (since, until) = (secs("since"), secs("until"));
+        let wanted = filters(req);
+        let known: [Test; 5] = [
+            ("type", |e, v| e["Type"] == *v),
+            ("event", |e, v| e["Action"] == *v),
+            ("container", |e, v| {
+                e["Type"] == "container"
+                    && (e["Actor"]["Attributes"]["name"] == *v
+                        || e["Actor"]["ID"].as_str().is_some_and(|i| i.starts_with(v)))
+            }),
+            ("image", |e, v| {
+                e["Type"] == "image" && e["Actor"]["ID"] == *v
+            }),
+            ("label", |e, v| has_label(&e["Actor"]["Attributes"], v)),
+        ];
+        if let Err(e) = keep(Vec::new(), &wanted, &known) {
+            return fail(stream, 400, &e);
+        }
         let path = rustainer_core::events::path(&self.paths);
         let mut at = match since {
             Some(_) => 0,
@@ -1258,7 +1662,29 @@ impl Server {
                     if since.is_some_and(|s| when < s) || until.is_some_and(|u| when > u) {
                         continue;
                     }
-                    stream.write_all(format!("{}\n", docker_event(&e)).as_bytes())?;
+                    let mut said = docker_event(&e);
+                    // A container's labels travel with its events, which
+                    // is how a client follows only its own.
+                    if said["Type"] == "container" {
+                        let name = e["id"].as_str().unwrap_or("");
+                        let note = self.read_note(name);
+                        // ponytail: once its note is removed the id is
+                        // the name in hex again, so a `destroy` can
+                        // carry another id than the `create` did. The
+                        // name attribute is the one that holds.
+                        let id = json!(docker_id(name, note.as_ref()));
+                        said["Actor"]["ID"] = id.clone();
+                        said["id"] = id;
+                        if let Some(note) = note {
+                            for (k, v) in note["Labels"].as_object().into_iter().flatten() {
+                                said["Actor"]["Attributes"][k] = v.clone();
+                            }
+                            said["Actor"]["Attributes"]["image"] = note["Image"].clone();
+                        }
+                    }
+                    for said in keep(vec![said], &wanted, &known).unwrap_or_default() {
+                        stream.write_all(format!("{said}\n").as_bytes())?;
+                    }
                 }
                 stream.flush()?;
             }
@@ -1301,8 +1727,16 @@ impl Server {
         }
         let _gone = Gone(dir.clone());
         // `tar` itself refuses members that would land outside `dir`.
+        // Compose sends its context gzipped, and `tar` only works that
+        // out for itself when it reads a file it can seek in.
+        let unzip: &[&str] = if req.body.starts_with(&[0x1f, 0x8b]) {
+            &["-z"]
+        } else {
+            &[]
+        };
         let mut tar = Command::new("tar")
             .arg("-x")
+            .args(unzip)
             .arg("-C")
             .arg(&dir)
             .stdin(Stdio::piped())
@@ -1402,12 +1836,13 @@ impl Server {
     /// The three built-in modes and every network that was created,
     /// read from where `network create` records them.
     fn docker_networks(&self) -> Vec<Value> {
+        let labels = |name: &str| self.labels("network", name);
         let shape = |name: &str, driver: &str, ipam: Value| {
             json!({
                 "Name": name, "Id": name, "Created": rfc3339(0), "Scope": "local",
                 "Driver": driver, "EnableIPv6": false, "Internal": false,
                 "Attachable": false, "Ingress": false, "Containers": {}, "Options": {},
-                "Labels": {}, "IPAM": { "Driver": "default", "Config": ipam },
+                "Labels": labels(name), "IPAM": { "Driver": "default", "Config": ipam },
             })
         };
         let mut out = vec![
@@ -1446,10 +1881,12 @@ impl Server {
             if !e.path().is_dir() {
                 continue;
             }
+            let name = e.file_name().to_string_lossy().into_owned();
             out.push(json!({
-                "Name": e.file_name().to_string_lossy(), "Driver": "local",
+                "Labels": self.labels("volume", &name),
+                "Name": name, "Driver": "local",
                 "Mountpoint": e.path().display().to_string(), "CreatedAt": rfc3339(0),
-                "Labels": {}, "Options": {}, "Scope": "local",
+                "Options": {}, "Scope": "local",
             }));
         }
         out.sort_by_key(|v| v["Name"].as_str().map(str::to_owned));
@@ -1483,6 +1920,8 @@ impl Server {
             "Id": image.digest,
             "RepoTags": [name],
             "RepoDigests": [],
+            // Not kept by the store; a client parses this as a time.
+            "Created": rfc3339(0),
             "Os": "linux",
             "Architecture": arch(),
             "Config": {
@@ -1589,6 +2028,72 @@ mod tests {
         ] {
             assert!(!is_name(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_filter_keeps_what_was_asked_for_and_refuses_what_it_does_not_know() {
+        let items = || {
+            vec![
+                json!({ "Id": "web", "Labels": { "app": "shop", "tier": "front" } }),
+                json!({ "Id": "db", "Labels": { "app": "shop" } }),
+                json!({ "Id": "other", "Labels": {} }),
+            ]
+        };
+        let known: [Test; 2] = [
+            BY_LABEL,
+            ("name", |c, v| {
+                name_matches(c["Id"].as_str().unwrap_or(""), v)
+            }),
+        ];
+        let ids = |f: &[(&str, &[&str])]| {
+            let f = f
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), v.iter().map(|s| (*s).to_owned()).collect()))
+                .collect();
+            keep(items(), &f, &known).map(|l| {
+                l.iter()
+                    .map(|c| c["Id"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(ids(&[]).unwrap(), ["web", "db", "other"]);
+        assert_eq!(ids(&[("label", &["app=shop"])]).unwrap(), ["web", "db"]);
+        assert_eq!(ids(&[("label", &["tier"])]).unwrap(), ["web"]);
+        assert_eq!(ids(&[("label", &["app=bank"])]).unwrap(), [""; 0]);
+        // Two labels are both wanted, not either.
+        assert_eq!(
+            ids(&[("label", &["app=shop", "tier=front"])]).unwrap(),
+            ["web"]
+        );
+        assert_eq!(ids(&[("name", &["web", "db"])]).unwrap(), ["web", "db"]);
+        // Both filters must hold.
+        assert_eq!(
+            ids(&[("label", &["app=shop"]), ("name", &["^/db$"])]).unwrap(),
+            ["db"]
+        );
+        // Anchors mean what they say; without them, anywhere will do.
+        assert_eq!(ids(&[("name", &["^/d$"])]).unwrap(), [""; 0]);
+        assert_eq!(ids(&[("name", &["the"])]).unwrap(), ["other"]);
+        assert!(ids(&[("ancestor", &["alpine"])]).is_err());
+    }
+
+    #[test]
+    fn an_id_is_the_notes_or_the_name_in_hex() {
+        let id = docker_id("web", None);
+        assert_eq!(id.len(), 64);
+        assert!(id.starts_with("776562000000"));
+        assert_ne!(id[..12], docker_id("web2", None)[..12]);
+        assert_eq!(docker_id("web", Some(&json!({ "Id": "abc" }))), "abc");
+    }
+
+    #[test]
+    fn a_tail_starts_where_the_last_lines_do() {
+        assert_eq!(tail_start(b"a\nb\nc\n", 1), 4);
+        assert_eq!(tail_start(b"a\nb\nc\n", 2), 2);
+        assert_eq!(tail_start(b"a\nb\nc", 1), 4);
+        assert_eq!(tail_start(b"a\nb\nc\n", 9), 0);
+        assert_eq!(tail_start(b"a\nb\n", 0), 4);
+        assert_eq!(tail_start(b"", 3), 0);
     }
 
     #[test]

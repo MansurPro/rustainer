@@ -198,7 +198,16 @@ for c in alpha gamma delta epsilon; do
     timeout 60 "$B" rm --force "$c" >/dev/null 2>&1
 done
 sleep 1
+BRIDGE=$("$B" network ls 2>/dev/null | awk '$1 == "app" { print $3 }')
+HAD_BRIDGE=no; [ -n "$BRIDGE" ] && [ -e "/sys/class/net/$BRIDGE" ] && HAD_BRIDGE=yes
 "$B" network rm app >/dev/null 2>&1 && ok "and it can once they are gone" || bad "rm failed when empty"
+# Left behind, the bridge keeps the subnet's route, and the next network
+# given that subnet cannot be reached.
+if [ "$HAD_BRIDGE" = yes ]; then
+    check "its bridge interface goes with it" "$([ -e "/sys/class/net/$BRIDGE" ] && echo left || echo gone)" "gone"
+else
+    skip "bridge removal: this run made no bridge to remove"
+fi
 "$B" network rm data >/dev/null 2>&1
 
 echo

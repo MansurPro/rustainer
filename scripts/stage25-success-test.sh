@@ -95,7 +95,9 @@ contains "docker images lists what is in the store" "$(D images 2>&1)" "alpine"
 echo
 echo "2. A container, start to finish"
 ID=$(D run -d --name web --network none -e GREETING=hi "$IMG" sh -c 'echo started; echo "to stderr" >&2; sleep 300' 2>&1 | tail -1)
-check "docker run -d prints the container's id" "$ID" "web"
+check "docker run -d prints the container's id, as long as Docker's" "${#ID}" "64"
+check "a container answers to its name, its id, and the start of its id" \
+    "$(D inspect -f '{{.Name}}' web "$ID" "$(echo "$ID" | cut -c1-12)" 2>&1 | tr '\n' ' ')" "/web /web /web "
 contains "docker ps shows it running" "$(D ps --format '{{.Names}} {{.State}}' 2>&1)" "web running"
 sleep 0.5
 check "docker logs has its standard output" "$(D logs web 2>/dev/null)" "started"
@@ -203,7 +205,7 @@ D rm -f web2 >/dev/null 2>&1
 echo
 echo "8. Events, as they happen and from the record"
 SINCE=$(date +%s)
-timeout -s KILL 30 "$DOCKER" events --format '{{.Type}} {{.Action}} {{.Actor.ID}}' > "$SCRATCH/events.txt" 2>&1 &
+timeout -s KILL 30 "$DOCKER" events --format '{{.Type}} {{.Action}} {{.Actor.Attributes.name}}' > "$SCRATCH/events.txt" 2>&1 &
 EV_PID=$!
 sleep 1
 D run --name evt --network none "$IMG" true >/dev/null 2>&1
@@ -214,10 +216,50 @@ contains "docker events shows a container being created, live" "$(cat "$SCRATCH/
 contains "and ending" "$(cat "$SCRATCH/events.txt")" "container die evt"
 contains "and being removed, in Docker's word for it" "$(cat "$SCRATCH/events.txt")" "container destroy evt"
 contains "docker events --since --until replays the record and returns" \
-    "$(D events --since "$SINCE" --until "$(($(date +%s) + 1))" --format '{{.Action}} {{.Actor.ID}}' 2>&1)" "destroy evt"
+    "$(D events --since "$SINCE" --until "$(($(date +%s) + 1))" --format '{{.Action}} {{.Actor.Attributes.name}}' 2>&1)" "destroy evt"
 
 echo
-echo "9. What is not there says so"
+echo "9. Labels, and asking for less than everything"
+D run -d --name lab1 --network none --label app=shop --label tier=front "$IMG" sh -c 'echo one; echo two; echo three; sleep 300' >/dev/null 2>&1
+D run -d --name lab2 --network none --label app=shop "$IMG" sleep 300 >/dev/null 2>&1
+D run -d --name plain --network none "$IMG" sleep 300 >/dev/null 2>&1
+check "docker inspect shows the labels a container was given" \
+    "$(D inspect -f '{{index .Config.Labels "app"}} {{index .Config.Labels "tier"}}' lab1 2>&1)" "shop front"
+check "docker ps --filter label= lists only what carries it" \
+    "$(D ps --filter label=app=shop --format '{{.Names}}' 2>&1 | sort | tr '\n' ' ')" "lab1 lab2 "
+check "two labels asked for are both required" \
+    "$(D ps --filter label=app=shop --filter label=tier=front --format '{{.Names}}' 2>&1 | tr '\n' ' ')" "lab1 "
+check "a label nothing carries lists nothing" "$(D ps -q --filter label=app=bank 2>&1 | wc -l | tr -d ' ')" "0"
+check "docker ps --filter name= finds by name" "$(D ps --filter name=lab2 --format '{{.Names}}' 2>&1)" "lab2"
+D stop -t 1 plain >/dev/null 2>&1
+check "docker ps --filter status=exited finds the stopped one" \
+    "$(D ps --filter status=exited --format '{{.Names}}' 2>&1)" "plain"
+contains "a filter this engine does not know is refused, not ignored" \
+    "$(D ps --filter ancestor=alpine 2>&1)" "invalid filter"
+contains "docker top lists what runs inside" "$(D top lab1 2>&1)" "sleep 300"
+sleep 0.5
+check "docker logs --tail gives the last lines only" "$(D logs --tail 1 lab1 2>&1)" "three"
+SINCE=$(date +%s)
+D restart -t 1 lab2 >/dev/null 2>&1
+D restart -t 1 plain >/dev/null 2>&1
+EVENTS=$(D events --since "$SINCE" --until "$(($(date +%s) + 1))" --filter label=app=shop --format '{{.Actor.Attributes.name}}' 2>&1 | sort -u | tr '\n' ' ')
+check "docker events --filter label= follows only those containers" "$EVENTS" "lab2 "
+check "docker events --filter event= keeps one kind" \
+    "$(D events --since "$SINCE" --until "$(($(date +%s) + 1))" --filter event=start --format '{{.Action}}' 2>&1 | sort -u | tr '\n' ' ')" "start "
+D rm -f lab1 lab2 plain >/dev/null 2>&1
+D network create --label owner=stage25 labnet >/dev/null 2>&1
+D network create othernet >/dev/null 2>&1
+check "docker network ls --filter label= lists the labelled network" \
+    "$(D network ls --filter label=owner=stage25 --format '{{.Name}}' 2>&1 | tr '\n' ' ')" "labnet "
+D network rm labnet othernet >/dev/null 2>&1
+D volume create --label owner=stage25 labvol >/dev/null 2>&1
+D volume create othervol >/dev/null 2>&1
+check "and docker volume ls --filter label= the labelled volume" \
+    "$(D volume ls --filter label=owner=stage25 --format '{{.Name}}' 2>&1 | tr '\n' ' ')" "labvol "
+D volume rm labvol othervol >/dev/null 2>&1
+
+echo
+echo "10. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D swarm init 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \

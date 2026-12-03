@@ -1,6 +1,6 @@
 # rustainer
 
-**A Docker alternative written from scratch in Rust.** One static 5 MiB binary,
+**A Docker alternative written from scratch in Rust.** One static binary of about 6 MiB,
 no daemon, no runc, no containerd - its own namespaces, cgroups, overlayfs,
 networking, image builder and registry client. It pulls and runs the images
 you already have, builds your Dockerfiles, runs your Compose files, and the
@@ -68,7 +68,8 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
   volumes, healthchecks, `depends_on`, multiple files merged.
 - **The Docker API.** `rustainer serve` answers the Docker Engine API, so
   `docker run`, `build`, `exec -it`, `logs`, `network`, `volume` and `events`
-  work unchanged against it.
+  work unchanged against it - and so does Docker's own `docker compose`:
+  `up`, `ps`, `logs`, `exec`, `--scale`, recreate-on-change, `build`, `down`.
 - **GPUs and models.** `--gpus all` through CDI or the NVIDIA tools; local
   LLM serving with `rustainer model run`, on the Mac's GPU too.
 - **Everything else you expect.** Volumes, `exec`, `-it` terminals, restart
@@ -83,7 +84,7 @@ keeps the full list of gaps, including the ones measuring found.
 
 ## Tested the hard way
 
-25 stage tests, about 900 assertions, each reading kernel state back from
+26 stage tests, about 950 assertions, each reading kernel state back from
 **inside** the container rather than trusting what a command printed. Every
 pull request runs all of them on CI, as root and as an unprivileged user.
 
@@ -131,6 +132,7 @@ is easier to reason about once the process model is not also in question.
 | 23 | User-defined networks, and names across them | **Done** |
 | 24 | A terminal in the page, and the rest of the app | **Done** |
 | 25 | The Docker Engine API - the real `docker` CLI drives this engine | **Done** |
+| 26 | Docker Compose itself, unmodified, drives this engine | **Done** |
 
 The eleven-stage ladder of `research/pass-2/RND.md` §17 is complete.
 Stages 12 onwards are the additive work §19 held back until the mechanisms
@@ -644,9 +646,20 @@ policies), `logs`, `wait`, `stop`, `kill`, `restart`, `rm`, `inspect`,
 checks, by running the real `docker` CLI with no Docker daemon in
 sight. A created-but-not-started container is a note on disk until it
 is started, because this engine has one step where Docker has two.
+Containers carry labels and Docker's 64-digit ids (answering to the
+id, a prefix of it, or the name), and `ps`, `network ls`, `volume ls`
+and `events` take `--filter`; one this engine does not know is refused
+rather than ignored, because the next call may be a removal. `top`,
+`logs --tail` and `rename` (before a container is started) are there.
+That is what Docker's `docker compose` plugin needs, and stage 26 runs
+it unmodified: `up -d`, `ps`, `logs`, `exec`, `top`, `port`, `--scale`,
+recreating a service whose configuration changed, `build` and `run`
+(with `DOCKER_BUILDKIT=0`, since the builder here is the classic one),
+`stop` and `down -v`. A service is reached by its name through
+`--network-alias`, which is a line in its peers' `/etc/hosts`.
 Everything else is answered with a 501 that names the request, so a
-tool finds out at the call that is missing: BuildKit sessions and
-swarm. `docker events` follows this engine's own event log. `docker build` works through the classic
+tool finds out at the call that is missing: BuildKit sessions, `cp`,
+`pause` and swarm. `docker events` follows this engine's own event log. `docker build` works through the classic
 builder's protocol, which this server asks the client for: the context
 arrives as a tar and this engine's own `build` does the work. `docker run -it`, `docker exec -it` and
 `-i` work: the client's connection becomes the container's terminal, or

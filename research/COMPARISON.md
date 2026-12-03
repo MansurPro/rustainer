@@ -480,17 +480,22 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   process that copies bytes, which costs a hop and cannot preserve the client
   address.
 - **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
-- **`commit`, `save`/`load`, `cp`, `diff`, `top`, `stats`.**
-- **Most of Docker's API.** `rustainer serve` answers the part of the
+- **`commit`, `save`/`load`, `cp`, `diff`, `stats`, `pause`.** (`top` is
+  answered through the Docker API only.)
+- **Parts of Docker's API.** `rustainer serve` answers the part of the
   Docker Engine API that the `docker` CLI's everyday commands use - `run`,
   `ps`, `logs`, `exec`, `inspect`, `stop`, `rm`, `pull`, `images`,
-  `network`, `volume`, `build` and `events`, with `-i` and `-it` - and
-  stage 25 drives it with the real CLI. That is enough for a person's
-  hands and for scripts built on those commands. It is not enough for a
-  tool that expects the whole API: BuildKit sessions (`docker buildx`)
-  are answered with
-  a named 501, and nothing has been run against it except the CLI - no
-  Testcontainers, no IDE integration, no Compose-through-the-API.
+  `network`, `volume`, `build`, `events` and `top`, with `-i` and `-it`,
+  labels and `--filter` - and stage 25 drives it with the real CLI.
+  Stage 26 drives it with Docker's own Compose plugin, unmodified: up,
+  scale, recreate, exec, build, down. What is still missing is answered
+  with a named 501: BuildKit sessions (`docker buildx`, so `compose
+  build` needs `DOCKER_BUILDKIT=0`), `cp`, `pause`, `stats`, renaming a
+  started container, connecting a running container to a second
+  network. Compose's two-services-one-alias case resolves to the first
+  container rather than rotating, since names here are `/etc/hosts`
+  lines and not DNS. Nothing else has been run against it - no
+  Testcontainers, no IDE integration.
 - **A stable API.** `rustainer serve` speaks its own small JSON, not Docker's
   Engine API, so nothing built against `/v1.4x/containers/json` works.
 
