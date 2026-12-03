@@ -483,11 +483,12 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
 - **Most of BuildKit.** `docker build` and `docker compose build` work
   as their CLIs now send them, in BuildKit's protocol - but what answers
   is this engine's builder behind the `dockerfile.v0` frontend, with a
-  local directory as the context; `--secret`, `--ssh` and `--cache-from`
-  a registry are passed on to it. Not there: cache export (`--cache-to`),
-  multi-platform builds, Git and
-  tar contexts, named contexts, attestations, build history, and any
-  client that sends LLB instead of naming a frontend.
+  local directory or a tar archive as the context; `--secret`, `--ssh`
+  and `--cache-from` a registry are passed on to it. Not there: cache
+  export (which buildx itself refuses with Docker's default driver),
+  multi-platform builds, Git and URL contexts, named contexts,
+  attestations, build history, and any client that sends LLB instead
+  of naming a frontend.
 - **A few corners.** `commit --change` and `import --change` take
   CMD, ENTRYPOINT, ENV, WORKDIR, USER, LABEL and STOPSIGNAL only. A
   running container cannot be renamed; a stopped one can.
