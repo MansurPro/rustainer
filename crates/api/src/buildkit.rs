@@ -24,8 +24,8 @@
 //! async runtime the usual one assumes.
 // ponytail: one frontend (dockerfile.v0), one context (a local
 // directory), one exporter (the image store). Git and tar contexts,
-// named contexts, a forwarded SSH agent, cache export and
-// multi-platform builds are refused by name or ignored; each is an
+// named contexts, cache export and multi-platform builds are refused
+// by name or ignored; each is an
 // option to read and a flag to pass when the builder underneath has it.
 
 use std::collections::HashMap;
@@ -324,6 +324,101 @@ fn secret(session: &h2::Client, id: &str) -> io::Result<Option<Vec<u8>>> {
     Ok(data.filter(|_| call.status().is_some_and(|(code, _)| code == 0)))
 }
 
+/// Whether the client has an SSH agent to lend under the default id.
+fn has_agent(session: &h2::Client) -> bool {
+    let asked = session
+        .call("/moby.sshforward.v1.SSH/CheckAgent", &[])
+        .and_then(|mut call| {
+            call.send_message(&[])?;
+            call.close_send()?;
+            while call.recv_message()?.is_some() {}
+            Ok(call.status())
+        });
+    matches!(asked, Ok(Some((0, _))))
+}
+
+/// Carry one connection to the agent socket: what the build step
+/// writes goes to the client's agent as messages, and what the agent
+/// answers comes back, until either side is done.
+fn forward_agent(conn: std::os::unix::net::UnixStream, session: &h2::Client) -> io::Result<()> {
+    use std::io::Read;
+    let mut call = session.call(
+        "/moby.sshforward.v1.SSH/ForwardAgent",
+        &[("buildkit.ssh.id", "default")],
+    )?;
+    let sending = call.sending();
+    let mut from_step = conn.try_clone()?;
+    let up = std::thread::spawn(move || {
+        let mut buf = vec![0u8; 32 * 1024];
+        while let Ok(n) = from_step.read(&mut buf) {
+            if n == 0
+                || sending
+                    .message(&Pb::default().bytes(1, &buf[..n]).0)
+                    .is_err()
+            {
+                break;
+            }
+        }
+        let _ = sending.close();
+    });
+    let mut to_step = conn;
+    while let Some(msg) = call.recv_message()? {
+        let data = fields(&msg).and_then(|f| {
+            f.iter().find_map(|(n, v)| match (n, v) {
+                (1, Field::Bytes(d)) => Some(d.to_vec()),
+                _ => None,
+            })
+        });
+        if to_step.write_all(&data.unwrap_or_default()).is_err() {
+            break;
+        }
+    }
+    // Ends the thread above, if the step has not hung up already.
+    let _ = to_step.shutdown(std::net::Shutdown::Both);
+    let _ = up.join();
+    Ok(())
+}
+
+/// A socket a build step can use as its SSH agent, for as long as this
+/// lives: every connection to it is carried to the client's own.
+struct Agent {
+    path: PathBuf,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Agent {
+    fn lend(dir: &Path, session: &Arc<h2::Client>) -> io::Result<Self> {
+        use std::sync::atomic::Ordering;
+        let path = dir.join("agent.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path)?;
+        // So the loop can look up from waiting and see it is over.
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (stopped, session) = (Arc::clone(&stop), Arc::clone(session));
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((conn, _)) => {
+                        let session = Arc::clone(&session);
+                        std::thread::spawn(move || {
+                            let _ = conn.set_nonblocking(false);
+                            let _ = forward_agent(conn, &session);
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        });
+        Ok(Self { path, stop })
+    }
+}
+
+impl Drop for Agent {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The ids of the secrets a Dockerfile's steps mount, and whether any
 /// step asks for an SSH agent. Read from the text, because which
 /// secrets a build wants is only written there: the client offers
@@ -573,13 +668,15 @@ fn run_frontend(
     // What the Dockerfile's steps will want mounted.
     let text = std::fs::read_to_string(&dockerfile).unwrap_or_default();
     let (wanted, ssh) = mounts_asked_for(&text);
-    if ssh {
-        return Err(
-            "rustainer's builder does not forward an SSH agent through BuildKit's protocol; \
-             build with `rustainer build --ssh default`"
-                .into(),
-        );
-    }
+    // An agent is lent where a step asks for one and the client has
+    // one to lend. Where it has none the step runs without, as it
+    // would in BuildKit: a mount is only an error if it says `required`.
+    let agent = match ssh && has_agent(&session) {
+        true => Some(
+            Agent::lend(&scratch, &session).map_err(|e| format!("lending the SSH agent: {e}"))?,
+        ),
+        false => None,
+    };
     let mut secrets: Vec<(String, PathBuf)> = Vec::new();
     for (n, id) in wanted.iter().enumerate() {
         // An id goes into a `--secret id=...,src=...` word.
@@ -669,6 +766,11 @@ fn run_frontend(
     }
     if let Some(reference) = &cache_from {
         cmd.arg("--cache-from").arg(reference);
+    }
+    if let Some(agent) = &agent {
+        cmd.arg("--ssh")
+            .arg("default")
+            .env("SSH_AUTH_SOCK", &agent.path);
     }
     cmd.arg(&context);
 
@@ -1008,6 +1110,49 @@ mod tests {
                 .0
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_step_reaches_the_clients_agent_through_the_session() {
+        use std::io::Read;
+        // The client's side of a session: it answers the agent call
+        // by sending back what it was sent, in capitals.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            let _ = h2::serve(&s, |headers, mut stream| {
+                let has = |n: &str, v: &str| headers.iter().any(|(k, val)| k == n && val == v);
+                assert!(has(":path", "/moby.sshforward.v1.SSH/ForwardAgent"));
+                assert!(has("buildkit.ssh.id", "default"));
+                stream.respond().unwrap();
+                while let Some(m) = stream.recv_message().unwrap() {
+                    let said = string_of(&fields(&m).unwrap(), 1).to_uppercase();
+                    stream
+                        .send_message(&Pb::default().string(1, &said).0)
+                        .unwrap();
+                }
+                stream.finish(0, "").unwrap();
+            });
+        });
+        let tcp = TcpStream::connect(addr).unwrap();
+        let session = Arc::new(h2::Client::start(&tcp).unwrap());
+        let dir = std::env::temp_dir().join(format!("rustainer-agent-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let agent = Agent::lend(&dir, &session).unwrap();
+        // The build step's side: an ordinary client of an ordinary socket.
+        let mut step = std::os::unix::net::UnixStream::connect(&agent.path).unwrap();
+        step.write_all(b"sign this").unwrap();
+        let mut back = [0u8; 9];
+        step.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"SIGN THIS");
+        step.write_all(b"again").unwrap();
+        let mut back = [0u8; 5];
+        step.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"AGAIN");
+        drop(step);
+        drop(agent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
