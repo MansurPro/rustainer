@@ -670,9 +670,9 @@ Dockerfile and the context a file at a time, with this engine's own
 builder doing the build and its output sent as the progress. The
 HTTP/2 is written out here (`crates/api/src/h2.rs`), since the usual
 crate for it brings an async runtime. What that covers is a
-Dockerfile and a local context, `--secret`, `--ssh`, and `--cache-from`
-a registry; cache export, multi-platform builds and build graphs sent
-as LLB are refused or not read. `docker commit`, `save` and `load` are this engine's own: an
+Dockerfile, a context that is a directory or a tar archive, `--secret`,
+`--ssh`, and `--cache-from` a registry; Git and URL contexts,
+multi-platform builds and build graphs sent as LLB are refused. `docker commit`, `save` and `load` are this engine's own: an
 archive is an OCI image layout, which Docker 25 and later read and
 write too. `docker stats` reads the container's cgroup counters, a sample
 a second. `docker pause` freezes the container's cgroup, and `docker cp`

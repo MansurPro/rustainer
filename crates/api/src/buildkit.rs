@@ -22,9 +22,9 @@
 //! (`moby/buildkit` v0.25), and are written out by hand below: a dozen
 //! small protobuf messages do not justify a code generator and the
 //! async runtime the usual one assumes.
-// ponytail: one frontend (dockerfile.v0), one context (a local
-// directory), one exporter (the image store). Git and tar contexts,
-// named contexts, cache export and multi-platform builds are refused
+// ponytail: one frontend (dockerfile.v0), a context that is a local
+// directory or a tar archive, one exporter (the image store). Git and
+// URL contexts, named contexts, cache export and multi-platform builds are refused
 // by name or ignored; each is an
 // option to read and a flag to pass when the builder underneath has it.
 
@@ -301,6 +301,71 @@ const ERR: u64 = 4;
 const MODE_DIR: u64 = 1 << 31;
 const MODE_SYMLINK: u64 = 1 << 27;
 const MODE_TYPE: u64 = MODE_DIR | MODE_SYMLINK | 1 << 26 | 1 << 25 | 1 << 24 | 1 << 21 | 1 << 19;
+
+/// Fetch a context the client holds as one archive, and unpack it
+/// into `dest`: what `docker build - < context.tar` offers. The client
+/// sends the archive's bytes as they are; `tar` is given them the same
+/// way, and keeps every member inside the directory.
+fn pull_archive(session: &h2::Client, id: &str, dest: &Path) -> io::Result<u64> {
+    use std::process::{Command, Stdio};
+    let path = format!("/{id}");
+    let mut call = session.call(
+        "/moby.upload.v1.Upload/Pull",
+        &[("urlhost", "buildkit-session"), ("urlpath", &path)],
+    )?;
+    let mut tar: Option<std::process::Child> = None;
+    let mut total = 0u64;
+    while let Some(msg) = call.recv_message()? {
+        let data = fields(&msg)
+            .and_then(|f| {
+                f.iter().find_map(|(n, v)| match (n, v) {
+                    (1, Field::Bytes(d)) => Some(d.to_vec()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+        if data.is_empty() {
+            continue;
+        }
+        if tar.is_none() {
+            // Read from a pipe, `tar` cannot look ahead to see whether
+            // it was handed gzip; the first bytes say.
+            let unzip: &[&str] = match data.starts_with(&[0x1f, 0x8b]) {
+                true => &["-z"],
+                false => &[],
+            };
+            tar = Some(
+                Command::new("tar")
+                    .arg("-x")
+                    .args(unzip)
+                    .arg("-C")
+                    .arg(dest)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()?,
+            );
+        }
+        if let Some(stdin) = tar.as_mut().and_then(|t| t.stdin.as_mut()) {
+            stdin.write_all(&data)?;
+        }
+        total += data.len() as u64;
+    }
+    if !call.status().is_some_and(|(code, _)| code == 0) {
+        return Err(io::Error::other("the client did not send the archive"));
+    }
+    let Some(mut tar) = tar else {
+        return Err(io::Error::other("the archive is empty"));
+    };
+    drop(tar.stdin.take());
+    let out = tar.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        ));
+    }
+    Ok(total)
+}
 
 /// Ask the client for a secret by its id. `None` if it has none by
 /// that name, which is not an error: a mount may say `required=false`.
@@ -584,13 +649,21 @@ fn run_frontend(
             .map(|(_, v)| v.as_str())
     };
     // What this builder cannot do is said, not half-done.
-    if option("context").is_some_and(|v| !v.is_empty()) {
-        return Err(
-            "rustainer's builder does not support a context that is not a local directory \
-             through BuildKit's protocol"
-                .into(),
-        );
-    }
+    // A context is a local directory, fetched a file at a time, unless
+    // it is named - and the one name understood is the client's own
+    // for an archive it holds, as `docker build - < context.tar` sends.
+    let archive = match option("context").filter(|c| !c.is_empty()) {
+        None => None,
+        Some(url) => Some(
+            url.strip_prefix("http://buildkit-session/")
+                .ok_or_else(|| {
+                    format!(
+                        "rustainer's builder takes a directory or a tar archive as its context \
+                 through BuildKit's protocol, not {url}; clone or download it first"
+                    )
+                })?,
+        ),
+    };
     let host = match std::env::consts::ARCH {
         "x86_64" => "linux/amd64",
         "aarch64" => "linux/arm64",
@@ -644,21 +717,32 @@ fn run_frontend(
     let filename = option("filename")
         .filter(|f| !f.is_empty())
         .unwrap_or("Dockerfile");
-    let v = Vertex::start(
-        build,
-        &format!("[internal] load build definition from {filename}"),
-    );
-    let got = fetch(&session, "dockerfile", Some(filename), &dockerfiles);
-    v.done(
-        build,
-        got.as_ref()
-            .err()
-            .map(ToString::to_string)
-            .as_deref()
-            .unwrap_or(""),
-    );
-    got.map_err(|e| format!("reading the Dockerfile: {e}"))?;
-    let dockerfile = under(&dockerfiles, filename).map_err(|e| e.to_string())?;
+    let done = |v: Vertex, got: &io::Result<u64>| {
+        let why = got.as_ref().err().map(ToString::to_string);
+        v.done(build, why.as_deref().unwrap_or(""));
+    };
+    // An archive holds its own Dockerfile; a directory's is asked for
+    // on its own, since `-f` may name one outside the context.
+    let dockerfile = match archive {
+        Some(id) => {
+            let v = Vertex::start(build, "[internal] load build context");
+            let got = pull_archive(&session, id, &context);
+            done(v, &got);
+            got.map_err(|e| format!("reading the build context: {e}"))?;
+            under(&context, filename)
+        }
+        None => {
+            let v = Vertex::start(
+                build,
+                &format!("[internal] load build definition from {filename}"),
+            );
+            let got = fetch(&session, "dockerfile", Some(filename), &dockerfiles);
+            done(v, &got);
+            got.map_err(|e| format!("reading the Dockerfile: {e}"))?;
+            under(&dockerfiles, filename)
+        }
+    }
+    .map_err(|e| e.to_string())?;
     if !dockerfile.is_file() {
         return Err(format!(
             "failed to read dockerfile: open {filename}: no such file or directory"
@@ -720,17 +804,12 @@ fn run_frontend(
         }
     }
 
-    let v = Vertex::start(build, "[internal] load build context");
-    let got = fetch(&session, "context", None, &context);
-    v.done(
-        build,
-        got.as_ref()
-            .err()
-            .map(ToString::to_string)
-            .as_deref()
-            .unwrap_or(""),
-    );
-    got.map_err(|e| format!("reading the build context: {e}"))?;
+    if archive.is_none() {
+        let v = Vertex::start(build, "[internal] load build context");
+        let got = fetch(&session, "context", None, &context);
+        done(v, &got);
+        got.map_err(|e| format!("reading the build context: {e}"))?;
+    }
 
     // No name asked for: the image still has to be findable afterwards.
     let name = match asked.name.split(',').next().filter(|n| !n.is_empty()) {

@@ -236,6 +236,20 @@ EOF
     check "and is not in the image" \
         "$(D run --rm --network none bksecret:1 sh -c 'cat /run/secrets/token 2>/dev/null | grep -c kept' 2>/dev/null)" "0"
     check "nor left on this server" "$(ls "${TMPDIR:-/tmp}" | grep -c rustainer-buildkit)" "0"
+    # A context that is an archive on standard input: sent whole, and
+    # its Dockerfile is the one inside it.
+    mkdir -p "$SCRATCH/tarctx"; echo "from an archive" > "$SCRATCH/tarctx/payload"
+    printf 'FROM %s\nCOPY payload /payload\nCMD ["cat", "/payload"]\n' "$IMG" > "$SCRATCH/tarctx/Dockerfile"
+    tar -c -C "$SCRATCH/tarctx" . | timeout -s KILL 120 "$DOCKER" build --network none -t bktar:1 - >/dev/null 2>&1
+    check "docker build - takes a tar archive as the context" "$(D run --rm --network none bktar:1 2>&1)" "from an archive"
+    echo "from a gzipped archive" > "$SCRATCH/tarctx/payload"
+    tar -cz -C "$SCRATCH/tarctx" . | timeout -s KILL 120 "$DOCKER" build --network none -t bktar:2 - >/dev/null 2>&1
+    check "gzipped or not" "$(D run --rm --network none bktar:2 2>&1)" "from a gzipped archive"
+    # Which sentence refuses it depends on the client: a newer buildx
+    # asks about the context before it asks for the build.
+    timeout -s KILL 60 "$DOCKER" build --network none -t bkurl:1 https://example.invalid/repo.git >/dev/null 2>&1
+    check "a context that is a URL is refused" "$([ $? -ne 0 ] && echo refused)" "refused"
+    check "and nothing is built of it" "$("$B" images 2>&1 | grep -c bkurl)" "0"
     if command -v python3 >/dev/null 2>&1; then
         # Something for SSH_AUTH_SOCK to name: a socket, as an agent's is.
         python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SCRATCH/agent.sock"
