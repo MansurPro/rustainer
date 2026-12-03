@@ -175,6 +175,9 @@ struct Progress {
     built: Option<Result<Vec<(String, String)>, String>>,
     /// The client has said the frontend is done.
     returned: bool,
+    /// The client asked for a build graph to be solved, which is only
+    /// ever pretended: see `LLBBridge/Solve`.
+    graph: bool,
 }
 
 /// One build, shared by the several calls that are about it.
@@ -1055,6 +1058,7 @@ fn refuse(stream: &mut Stream, status: u32, message: &str) -> io::Result<()> {
 }
 
 const UNKNOWN: u32 = 2;
+const NOT_FOUND: u32 = 5;
 const UNIMPLEMENTED: u32 = 12;
 
 fn call(engine: &Engine, headers: &Headers, stream: &mut Stream) -> io::Result<()> {
@@ -1138,7 +1142,16 @@ fn call(engine: &Engine, headers: &Headers, stream: &mut Stream) -> io::Result<(
                     p.returned = true;
                 });
             }
-            let outcome = build.wait(BUILD_LIMIT, |p| p.returned.then(|| p.built.take()));
+            let outcome = build.wait(BUILD_LIMIT, |p| {
+                p.returned.then(|| match (p.built.take(), p.graph) {
+                    // A graph was all there was, and nothing was built.
+                    (None, true) => Some(Err(
+                        "rustainer's builder runs Dockerfiles, not BuildKit build graphs"
+                            .to_owned(),
+                    )),
+                    (built, _) => built,
+                })
+            });
             build.update(|p| p.finished = true);
             builds()
                 .lock()
@@ -1169,11 +1182,24 @@ fn call(engine: &Engine, headers: &Headers, stream: &mut Stream) -> io::Result<(
             let reference = header("buildkit-controlapi-buildid").to_owned();
             let build = build_for(&reference);
             let frontend = string_of(&request, 2);
+            if frontend.is_empty() {
+                // A build graph. A newer buildx sends one before the
+                // build, to look in a remote context for a policy file
+                // beside the Dockerfile. This server solves no graphs;
+                // it hands back a reference to nothing, every question
+                // about which is answered "no such file". If a graph
+                // turns out to be the whole build, `Solve` says so.
+                build.update(|p| p.graph = true);
+                return reply(
+                    stream,
+                    &Pb::default().message(
+                        3,
+                        &Pb::default().message(3, &Pb::default().string(1, "rustainer-graph")),
+                    ),
+                );
+            }
             let built = match frontend.as_str() {
                 "dockerfile.v0" => run_frontend(engine, &build, &reference, &map_of(&request, 3)),
-                "" => Err(
-                    "rustainer's builder runs Dockerfiles, not BuildKit build graphs".to_owned(),
-                ),
                 other => Err(format!("rustainer's builder has no frontend {other:?}")),
             };
             let failed = built.as_ref().err().cloned();
@@ -1190,6 +1216,16 @@ fn call(engine: &Engine, headers: &Headers, stream: &mut Stream) -> io::Result<(
                     ),
                 ),
             }
+        }
+        "/moby.buildkit.v1.frontend.LLBBridge/StatFile"
+        | "/moby.buildkit.v1.frontend.LLBBridge/ReadFile"
+        | "/moby.buildkit.v1.frontend.LLBBridge/ReadDir" => {
+            // Asked of the nothing a graph came to.
+            refuse(
+                stream,
+                NOT_FOUND,
+                &format!("{}: no such file or directory", string_of(&request, 2)),
+            )
         }
         "/moby.buildkit.v1.frontend.LLBBridge/Return" => {
             let build = build_for(header("buildkit-controlapi-buildid"));
