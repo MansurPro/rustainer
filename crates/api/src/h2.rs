@@ -494,7 +494,6 @@ impl Stream {
     }
 
     /// The gRPC status in what the peer has sent, once it has ended.
-    #[cfg(test)]
     pub fn status(&self) -> Option<(u32, String)> {
         let find = |name: &str| {
             self.received

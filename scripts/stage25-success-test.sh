@@ -217,6 +217,7 @@ EOF
     check "docker build with nothing set - BuildKit's protocol - builds here too" \
         "$(D run --rm --network none bkbuilt:1 2>/dev/null | tr '\n' ' ')" "built for buildkit from the context "
     contains "its progress is this engine's own build" "$BK" "[rustainer] build bkbuilt:1"
+    contains "each instruction is a step of its own" "$BK" "[4/8] RUN"
     contains "with what the steps printed" "$BK" "seen in the log"
     check "a context larger than one window arrives whole" \
         "$(D run --rm --network none bkbuilt:1 sh -c 'sha256sum < /ctx/sub/large' 2>/dev/null | cut -c1-32)" \
@@ -228,6 +229,13 @@ EOF
     check "-f outside the context and --target are honoured" "$(D run --rm --network none bkbuilt:2 cat /extra 2>&1)" "extra"
     contains "a build with no name still says what it made" \
         "$(timeout -s KILL 120 "$DOCKER" build --network none -q "$SCRATCH/ctx" 2>&1)" "sha256:"
+    echo "kept out of the image" > "$SCRATCH/token"
+    printf 'FROM %s\nRUN --mount=type=secret,id=token test "$(cat /run/secrets/token)" = "kept out of the image" && echo secret-was-readable\n' "$IMG" > "$SCRATCH/ctx/Dockerfile"
+    SEC=$(timeout -s KILL 120 "$DOCKER" build --network none --secret "id=token,src=$SCRATCH/token" -t bksecret:1 "$SCRATCH/ctx" 2>&1)
+    contains "docker build --secret reaches the step that mounts it" "$SEC" "secret-was-readable"
+    check "and is not in the image" \
+        "$(D run --rm --network none bksecret:1 sh -c 'cat /run/secrets/token 2>/dev/null | grep -c kept' 2>/dev/null)" "0"
+    check "nor left on this server" "$(ls "${TMPDIR:-/tmp}" | grep -c rustainer-buildkit)" "0"
     printf 'FROM %s\nRUN echo about-to-fail && exit 9\n' "$IMG" > "$SCRATCH/ctx/Dockerfile"
     BAD=$(timeout -s KILL 120 "$DOCKER" build --network none -t bkbroken:1 "$SCRATCH/ctx" 2>&1); RC=$?
     check "a build that fails is a docker build that fails" "$([ "$RC" -ne 0 ] && echo failed)" "failed"

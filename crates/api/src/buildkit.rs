@@ -24,9 +24,9 @@
 //! async runtime the usual one assumes.
 // ponytail: one frontend (dockerfile.v0), one context (a local
 // directory), one exporter (the image store). Git and tar contexts,
-// named contexts, secrets, SSH, cache import/export and multi-platform
-// builds are refused by name or ignored; each is an option to read and
-// a flag to pass when the builder underneath has it.
+// named contexts, a forwarded SSH agent, cache export and
+// multi-platform builds are refused by name or ignored; each is an
+// option to read and a flag to pass when the builder underneath has it.
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
@@ -302,6 +302,59 @@ const MODE_DIR: u64 = 1 << 31;
 const MODE_SYMLINK: u64 = 1 << 27;
 const MODE_TYPE: u64 = MODE_DIR | MODE_SYMLINK | 1 << 26 | 1 << 25 | 1 << 24 | 1 << 21 | 1 << 19;
 
+/// Ask the client for a secret by its id. `None` if it has none by
+/// that name, which is not an error: a mount may say `required=false`.
+fn secret(session: &h2::Client, id: &str) -> io::Result<Option<Vec<u8>>> {
+    let mut call = session.call("/moby.buildkit.secrets.v1.Secrets/GetSecret", &[])?;
+    call.send_message(&Pb::default().string(1, id).0)?;
+    call.close_send()?;
+    let mut data = None;
+    while let Some(msg) = call.recv_message()? {
+        data = Some(
+            fields(&msg)
+                .and_then(|f| {
+                    f.iter().find_map(|(n, v)| match (n, v) {
+                        (1, Field::Bytes(d)) => Some(d.to_vec()),
+                        _ => None,
+                    })
+                })
+                .unwrap_or_default(),
+        );
+    }
+    Ok(data.filter(|_| call.status().is_some_and(|(code, _)| code == 0)))
+}
+
+/// The ids of the secrets a Dockerfile's steps mount, and whether any
+/// step asks for an SSH agent. Read from the text, because which
+/// secrets a build wants is only written there: the client offers
+/// them one at a time to whoever asks by name.
+fn mounts_asked_for(dockerfile: &str) -> (Vec<String>, bool) {
+    let (mut ids, mut ssh) = (Vec::new(), false);
+    for word in dockerfile.split_whitespace() {
+        let Some(spec) = word.strip_prefix("--mount=") else {
+            continue;
+        };
+        let parts: Vec<&str> = spec.split(',').collect();
+        ssh |= parts.contains(&"type=ssh");
+        if !parts.contains(&"type=secret") {
+            continue;
+        }
+        let key = |k: &str| parts.iter().find_map(|p| p.strip_prefix(k));
+        // No id: the file's name where it is to appear, as BuildKit has it.
+        let id = key("id=").or_else(|| {
+            key("target=")
+                .or(key("dst="))
+                .and_then(|t| t.rsplit('/').next())
+        });
+        if let Some(id) = id.filter(|i| !i.is_empty())
+            && !ids.iter().any(|known| known == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    (ids, ssh)
+}
+
 /// A name the client gave for a file, as a path under `root` and
 /// nowhere else.
 fn under(root: &Path, name: &str) -> io::Result<PathBuf> {
@@ -436,16 +489,12 @@ fn run_frontend(
             .map(|(_, v)| v.as_str())
     };
     // What this builder cannot do is said, not half-done.
-    for (key, why) in [
-        ("context", "a context that is not a local directory"),
-        ("cache-from", "importing a build cache"),
-        ("cache-imports", "importing a build cache"),
-    ] {
-        if option(key).is_some_and(|v| !v.is_empty()) {
-            return Err(format!(
-                "rustainer's builder does not support {why} through BuildKit's protocol"
-            ));
-        }
+    if option("context").is_some_and(|v| !v.is_empty()) {
+        return Err(
+            "rustainer's builder does not support a context that is not a local directory \
+             through BuildKit's protocol"
+                .into(),
+        );
     }
     let host = match std::env::consts::ARCH {
         "x86_64" => "linux/amd64",
@@ -521,6 +570,59 @@ fn run_frontend(
         ));
     }
 
+    // What the Dockerfile's steps will want mounted.
+    let text = std::fs::read_to_string(&dockerfile).unwrap_or_default();
+    let (wanted, ssh) = mounts_asked_for(&text);
+    if ssh {
+        return Err(
+            "rustainer's builder does not forward an SSH agent through BuildKit's protocol; \
+             build with `rustainer build --ssh default`"
+                .into(),
+        );
+    }
+    let mut secrets: Vec<(String, PathBuf)> = Vec::new();
+    for (n, id) in wanted.iter().enumerate() {
+        // An id goes into a `--secret id=...,src=...` word.
+        if id.contains([',', '=']) {
+            continue;
+        }
+        if let Some(data) =
+            secret(&session, id).map_err(|e| format!("asking for secret {id}: {e}"))?
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = scratch.join(format!("secret-{n}"));
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut f| f.write_all(&data))
+                .map_err(|e| e.to_string())?;
+            secrets.push((id.clone(), path));
+        }
+    }
+    // A cache to start from, where the client named a registry.
+    let mut cache_from = option("cache-from")
+        .and_then(|c| c.split(',').next())
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned);
+    if let Some(imports) = option("cache-imports").filter(|i| !i.is_empty()) {
+        let imports: serde_json::Value = serde_json::from_str(imports).unwrap_or_default();
+        for import in imports.as_array().into_iter().flatten() {
+            match (import["Type"].as_str(), import["Attrs"]["ref"].as_str()) {
+                (Some("registry"), Some(reference)) => {
+                    cache_from.get_or_insert_with(|| reference.to_owned());
+                }
+                (kind, _) => {
+                    return Err(format!(
+                        "rustainer's builder imports a build cache from a registry, not from {:?}",
+                        kind.unwrap_or("")
+                    ));
+                }
+            }
+        }
+    }
+
     let v = Vertex::start(build, "[internal] load build context");
     let got = fetch(&session, "context", None, &context);
     v.done(
@@ -561,9 +663,16 @@ fn run_frontend(
     if let Some(n) = option("force-network-mode").filter(|n| !n.is_empty()) {
         cmd.arg("--network").arg(n);
     }
+    for (id, path) in &secrets {
+        cmd.arg("--secret")
+            .arg(format!("id={id},src={}", path.display()));
+    }
+    if let Some(reference) = &cache_from {
+        cmd.arg("--cache-from").arg(reference);
+    }
     cmd.arg(&context);
 
-    let v = Vertex::start(build, &format!("[rustainer] build {name}"));
+    let mut v = Vertex::start(build, &format!("[rustainer] build {name}"));
     // One pipe for both outputs, so the lines keep their order.
     let (reader, writer) = io::pipe().map_err(|e| e.to_string())?;
     let spawned = writer.try_clone().and_then(|err| {
@@ -585,8 +694,15 @@ fn run_frontend(
     let mut lines = io::BufReader::new(reader);
     let mut line = Vec::new();
     while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
-        v.log(build, 1, &line);
         let said = String::from_utf8_lossy(&line).trim().to_owned();
+        // The builder announces each instruction as `[3/7] RUN ...`.
+        // That is a step, and the client draws a step as a line of its
+        // own with what follows as its output.
+        if is_step(&said) {
+            std::mem::replace(&mut v, Vertex::start(build, &said)).done(build, "");
+        } else {
+            v.log(build, 1, &line);
+        }
         if !said.is_empty() {
             last = said;
         }
@@ -607,6 +723,18 @@ fn run_frontend(
         ("containerimage.digest".to_owned(), digest),
         ("image.name".to_owned(), name),
     ])
+}
+
+/// `[3/7] RUN make`: the builder saying which instruction it is on.
+fn is_step(line: &str) -> bool {
+    let Some((counter, rest)) = line.strip_prefix('[').and_then(|l| l.split_once("] ")) else {
+        return false;
+    };
+    let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    !rest.is_empty()
+        && counter
+            .split_once('/')
+            .is_some_and(|(n, of)| number(n) && number(of))
 }
 
 // --- the services --------------------------------------------------------------
@@ -863,6 +991,39 @@ mod tests {
         assert!(fields(&m.0[..m.0.len() - 1]).is_none());
         assert!(fields(&[0x0a, 0x7f, 0x01]).is_none());
         assert!(fields(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_dockerfile_says_which_secrets_it_wants() {
+        let (ids, ssh) = mounts_asked_for(
+            "FROM x\nRUN --mount=type=secret,id=npm cat /run/secrets/npm\n\
+             RUN --mount=type=cache,target=/c --mount=type=secret,target=/etc/token,required=false true\n\
+             RUN --mount=type=secret,id=npm again\n",
+        );
+        assert_eq!(ids, ["npm", "token"]);
+        assert!(!ssh);
+        assert!(mounts_asked_for("RUN --mount=type=ssh git clone x").1);
+        assert!(
+            mounts_asked_for("RUN echo --mount is just a word")
+                .0
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_step_is_told_from_what_a_step_printed() {
+        assert!(is_step("[1/5] FROM alpine:3.21"));
+        assert!(is_step("[12/12] CMD cat /x"));
+        for not in [
+            "[1/5]",
+            "[a/5] RUN x",
+            "[1] RUN x",
+            "output [1/5] here",
+            "",
+            "[/] x",
+        ] {
+            assert!(!is_step(not), "{not}");
+        }
     }
 
     #[test]
