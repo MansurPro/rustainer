@@ -497,9 +497,10 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   with a named 501: BuildKit sessions (`docker buildx`, so `compose
   build` needs `DOCKER_BUILDKIT=0`), renaming a
   started container, connecting a running container to a second
-  network. Compose's two-services-one-alias case resolves to the first
-  container rather than rotating, since names here are `/etc/hosts`
-  lines and not DNS. Nothing else has been run against it - no
+  network. Replicas sharing one alias are all listed, and each
+  client's list starts at a different one, which spreads clients across
+  them; it is not DNS round-robin, since names here are `/etc/hosts`
+  lines. Nothing else has been run against it - no
   Testcontainers, no IDE integration.
 - **A stable API.** `rustainer serve` speaks its own small JSON, not Docker's
   Engine API, so nothing built against `/v1.4x/containers/json` works.

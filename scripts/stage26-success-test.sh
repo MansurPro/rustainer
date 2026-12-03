@@ -181,6 +181,10 @@ check "and recreates none" "$(echo "$AGAIN" | grep -c Recreate)" "0"
 COMPOSE up -d --scale db=2 >/dev/null 2>&1
 check "--scale adds a second container of the service" \
     "$(COMPOSE ps --format '{{.Name}}' 2>&1 | sort | tr '\n' ' ')" "proj-db-1 proj-db-2 proj-web-1 "
+check "both replicas answer to the service's name" \
+    "$(COMPOSE exec -T web sh -c 'grep -c "[[:space:]]db$" /etc/hosts' 2>&1)" "2"
+check "and a replica asking for its own service finds one" \
+    "$(COMPOSE exec -T --index 1 db sh -c 'grep -c "[[:space:]]db$" /etc/hosts' 2>&1)" "2"
 COMPOSE up -d >/dev/null 2>&1
 check "and up without it takes the extra one away" \
     "$(COMPOSE ps --format '{{.Name}}' 2>&1 | sort | tr '\n' ' ')" "proj-db-1 proj-web-1 "

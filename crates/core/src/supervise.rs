@@ -1598,7 +1598,10 @@ pub fn refresh_network_hosts(paths: &Paths, network: &str) {
         }
     }
 
-    for (id, _, _) in &members {
+    // In one order for everybody, so that "starting after myself" below
+    // means a different first peer for each container.
+    members.sort();
+    for (at, (id, own_names, _)) in members.iter().enumerate() {
         let Ok(cfg) = Config::load(paths, id) else {
             continue;
         };
@@ -1606,11 +1609,18 @@ pub fn refresh_network_hosts(paths: &Paths, network: &str) {
             String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
         if let Some(ip) = &cfg.ip {
             body.push_str(&format!("{ip}\t{}\n", cfg.hostname));
-        }
-        for (peer_id, names, peer_ip) in &members {
-            if peer_id == id {
-                continue;
+            // Its own other names too: a replica asking for its
+            // service finds itself, rather than only its siblings.
+            for name in own_names.iter().filter(|n| **n != cfg.hostname) {
+                body.push_str(&format!("{ip}\t{name}\n"));
             }
+        }
+        // Each container lists its peers starting from the one after
+        // itself. Where several share a name - the replicas of a
+        // service - a resolver takes the first line it finds, and this
+        // way the clients do not all find the same one. It spreads
+        // them; it does not rotate, which a hosts file cannot do.
+        for (_, names, peer_ip) in members.iter().cycle().skip(at + 1).take(members.len() - 1) {
             for name in names {
                 body.push_str(&format!("{peer_ip}\t{name}\n"));
             }
