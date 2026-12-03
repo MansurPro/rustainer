@@ -299,6 +299,7 @@ D run -d --name box --network none "$IMG" sh -c 'echo made > /made; sleep 300' >
 sleep 0.5
 contains "docker commit makes an image of a container" "$(D commit box apisnap:1 2>&1)" "sha256:"
 check "which runs, with what the container wrote" "$(D run --rm --network none apisnap:1 cat /made 2>&1)" "made"
+contains "docker diff shows what the container wrote" "$(D diff box 2>&1)" "A /made"
 contains "docker export writes the container's filesystem" \
     "$(timeout -s KILL 60 "$DOCKER" export box 2>/dev/null | tar -t 2>/dev/null | grep -x -e made -e ./made)" "made"
 D commit -c 'CMD ["cat", "/made"]' box apisnap:2 >/dev/null 2>&1

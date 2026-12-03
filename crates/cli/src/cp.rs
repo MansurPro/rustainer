@@ -99,6 +99,51 @@ impl Drop for Scratch {
     }
 }
 
+/// `diff`: what a container has changed in its filesystem, read off
+/// its writable layer. `A` added, `C` changed, `D` deleted, as Docker
+/// prints them; a directory something changed under is itself `C`.
+pub fn cmd_diff(paths: &Paths, id: &str) -> Result<ExitCode> {
+    fn walk(
+        upper: &Path,
+        lower: &[PathBuf],
+        rel: &Path,
+        out: &mut Vec<(char, PathBuf)>,
+    ) -> Result<()> {
+        let mut entries: Vec<_> = std::fs::read_dir(upper.join(rel))?
+            .filter_map(Result::ok)
+            .collect();
+        entries.sort_by_key(std::fs::DirEntry::file_name);
+        for e in entries {
+            let child = rel.join(e.file_name());
+            let md = std::fs::symlink_metadata(e.path())?;
+            if crate::build::is_whiteout_device(&md) {
+                out.push(('D', child));
+                continue;
+            }
+            let was = crate::build::exists_in(lower, &child);
+            out.push((if was { 'C' } else { 'A' }, child.clone()));
+            if md.is_dir() {
+                walk(upper, lower, &child, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut layers = layers_of(paths, id)?;
+    let cfg = rustainer_core::supervise::Config::load(paths, id)?;
+    if layers.len() == cfg.layers.len() {
+        // No writable layer was ever made, so nothing was ever written.
+        return Ok(ExitCode::SUCCESS);
+    }
+    let upper = layers.pop().unwrap_or_default();
+    let mut out = Vec::new();
+    walk(&upper, &layers, Path::new(""), &mut out)
+        .with_context(|| format!("reading what {id} has written"))?;
+    for (kind, path) in out {
+        println!("{kind} /{}", path.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
 #[derive(Args)]
 pub struct ExportArgs {
     /// Write to this file instead of standard output.

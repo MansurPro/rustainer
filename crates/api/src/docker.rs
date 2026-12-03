@@ -628,11 +628,33 @@ impl Server {
             ("GET" | "HEAD" | "PUT", ["containers", id, "archive"]) => {
                 self.docker_archive(stream, req, id)
             }
+            ("GET", ["containers", id, "changes"]) => {
+                if !self.paths.dir(id).exists() {
+                    return Some(fail(stream, 404, &format!("No such container: {id}")));
+                }
+                let (code, out, err) = self.capture(&["diff", id]);
+                if code != 0 {
+                    return Some(fail(stream, 500, &String::from_utf8_lossy(&err)));
+                }
+                let changes: Vec<Value> = String::from_utf8_lossy(&out)
+                    .lines()
+                    .filter_map(|l| l.split_once(' '))
+                    .map(|(kind, path)| {
+                        let kind = match kind {
+                            "A" => 1,
+                            "D" => 2,
+                            _ => 0,
+                        };
+                        json!({ "Path": path, "Kind": kind })
+                    })
+                    .collect();
+                ok(stream, 200, &Value::Array(changes))
+            }
             ("GET", ["containers", id, "export"]) => {
                 if !self.paths.dir(id).exists() {
                     return Some(fail(stream, 404, &format!("No such container: {id}")));
                 }
-                self.docker_tar_from(stream, &["export", id])
+                self.docker_tar_from(stream, &["export", id], "")
             }
             ("GET", ["containers", id, "stats"]) => self.docker_stats(stream, req, id),
             ("GET", ["containers", id, "top"]) => match self.docker_top(id) {
@@ -1645,11 +1667,16 @@ impl Server {
         }
         let mut args = vec!["save"];
         args.extend(names.iter().map(String::as_str));
-        self.docker_tar_from(stream, &args)
+        self.docker_tar_from(stream, &args, "")
     }
 
     /// Send what a `rustainer` command writes, a tar, as it is written.
-    fn docker_tar_from(&self, stream: &mut TcpStream, args: &[&str]) -> std::io::Result<()> {
+    fn docker_tar_from(
+        &self,
+        stream: &mut TcpStream,
+        args: &[&str],
+        headers: &str,
+    ) -> std::io::Result<()> {
         use std::process::Stdio;
         let mut cmd = std::process::Command::new(&self.exe);
         if let Some(root) = &self.root_arg {
@@ -1663,7 +1690,7 @@ impl Server {
         stream.write_all(
             format!(
                 "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\n\
-                 Content-Type: application/x-tar\r\nConnection: close\r\n\r\n"
+                 Content-Type: application/x-tar\r\n{headers}Connection: close\r\n\r\n"
             )
             .as_bytes(),
         )?;
@@ -1678,9 +1705,6 @@ impl Server {
     /// (`HEAD`), fetches it as a tar (`GET`), or sends a tar to unpack
     /// into a directory (`PUT`); each is this engine's own `cp`, which
     /// does the work from inside the container.
-    // ponytail: an archive going OUT is held in memory before it is
-    // sent. Stream it, as `save` is, when someone copies out something
-    // that does not fit.
     fn docker_archive(
         &self,
         stream: &mut TcpStream,
@@ -1740,27 +1764,22 @@ impl Server {
             "mtime": rfc3339(stat["mtime"].as_u64().unwrap_or(0)),
             "linkTarget": stat["linkTarget"],
         });
-        let body = if req.method == "GET" {
-            let (code, tar, err) = self.capture(&["cp", &at, "-"]);
-            if code != 0 {
-                return fail(stream, 500, &String::from_utf8_lossy(&err));
-            }
-            tar
-        } else {
-            Vec::new()
-        };
+        let stat = format!(
+            "X-Docker-Container-Path-Stat: {}\r\n",
+            base64(said.to_string().as_bytes())
+        );
+        if req.method == "GET" {
+            // Sent as it is read, however large it is.
+            return self.docker_tar_from(stream, &["cp", &at, "-"], &stat);
+        }
         stream.write_all(
             format!(
                 "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\n\
-                 Content-Type: application/x-tar\r\n\
-                 X-Docker-Container-Path-Stat: {}\r\n\
-                 Content-Length: {}\r\nConnection: close\r\n\r\n",
-                base64(said.to_string().as_bytes()),
-                body.len()
+                 Content-Type: application/x-tar\r\n{stat}\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
             )
             .as_bytes(),
         )?;
-        stream.write_all(&body)?;
         stream.flush()
     }
 
@@ -1871,7 +1890,15 @@ impl Server {
     /// `docker top`: what runs in the container, read from `/proc` by
     /// asking which processes share its init's PID namespace.
     fn docker_top(&self, id: &str) -> Option<Value> {
-        let st = State::load(&self.paths, id).ok()?;
+        container_top(&self.paths, id)
+    }
+}
+
+/// What runs in container `id`, in the shape of Docker's `top`. Here
+/// and not behind the server: the command line prints the same list.
+pub fn container_top(paths: &rustainer_core::state::Paths, id: &str) -> Option<Value> {
+    {
+        let st = State::load(paths, id).ok()?;
         if !matches!(st.observed_status(), Status::Running | Status::Created) {
             return None;
         }
@@ -1909,7 +1936,9 @@ impl Server {
             "Processes": rows.into_iter().map(|(_, r)| r).collect::<Vec<_>>(),
         }))
     }
+}
 
+impl Server {
     fn docker_exec_create(
         &self,
         stream: &mut TcpStream,

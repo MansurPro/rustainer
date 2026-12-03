@@ -35,6 +35,7 @@
 //! not loopback produces a warning naming exactly what is being exposed.
 
 mod docker;
+pub use docker::container_top;
 pub mod http;
 
 use std::io::Read;

@@ -193,6 +193,10 @@ enum Command {
     /// `cp web:/etc/hosts .` and `cp ./site web:/srv`. With `-` for the
     /// host side it is a tar archive on standard output or input.
     Cp(cp::CpArgs),
+    /// Show what a container has added, changed and deleted.
+    Diff { id: String },
+    /// List the processes running in a container.
+    Top { id: String },
     /// Write a container's whole filesystem out as a tar archive.
     Export(cp::ExportArgs),
     /// Serve the local web UI and HTTP API.
@@ -1507,6 +1511,25 @@ fn real_main() -> Result<ExitCode> {
         Command::Unpause { id } => cmd_pause(&paths, &id, false),
         Command::Cp(a) => cp::cmd_cp(&paths, cli_root.as_deref(), a),
         Command::Export(a) => cp::cmd_export(&paths, a),
+        Command::Diff { id } => cp::cmd_diff(&paths, &id),
+        Command::Top { id } => {
+            let Some(top) = rustainer_api::container_top(&paths, &id) else {
+                bail!("{id} is not running");
+            };
+            let cell = |v: &serde_json::Value| v.as_str().unwrap_or("").to_owned();
+            let rows = top["Processes"].as_array().cloned().unwrap_or_default();
+            println!("{:<8} {:<8} {:<8} CMD", "UID", "PID", "PPID");
+            for r in rows {
+                println!(
+                    "{:<8} {:<8} {:<8} {}",
+                    cell(&r[0]),
+                    cell(&r[1]),
+                    cell(&r[2]),
+                    cell(&r[3])
+                );
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Stack(a) => cmd_stack(&paths, a),
         Command::Supervise { id } => cmd_supervise(&paths, &id),
         Command::Forward { fd, to } => cmd_forward(fd, &to),
