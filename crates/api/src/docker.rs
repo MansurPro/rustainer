@@ -687,7 +687,7 @@ impl Server {
                     .spawn();
                 let done = child.and_then(|mut c| {
                     if let Some(mut stdin) = c.stdin.take() {
-                        let _ = stdin.write_all(&req.body);
+                        let _ = req.send_body(&mut stdin);
                     }
                     c.wait_with_output()
                 });
@@ -1678,8 +1678,9 @@ impl Server {
     /// (`HEAD`), fetches it as a tar (`GET`), or sends a tar to unpack
     /// into a directory (`PUT`); each is this engine's own `cp`, which
     /// does the work from inside the container.
-    // ponytail: the archive is held in memory in both directions, like a
-    // build context. Stream it when someone copies something large.
+    // ponytail: an archive going OUT is held in memory before it is
+    // sent. Stream it, as `save` is, when someone copies out something
+    // that does not fit.
     fn docker_archive(
         &self,
         stream: &mut TcpStream,
@@ -1704,7 +1705,7 @@ impl Server {
                 .stderr(Stdio::piped())
                 .spawn()?;
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&req.body);
+                let _ = req.send_body(&mut stdin);
             }
             let done = child.wait_with_output()?;
             return match done.status.success() {
@@ -2111,8 +2112,6 @@ impl Server {
     /// tar in the body, everything else in the query. Unpacked, built by
     /// this engine's own `build`, and its output sent back a line at a
     /// time as it is produced.
-    // ponytail: the context is held in memory, so it is bounded by
-    // `MAX_UPLOAD`. Stream the body into `tar` if contexts outgrow it.
     fn docker_build(&self, stream: &mut TcpStream, req: &http::Request) -> std::io::Result<()> {
         use std::process::{Command, Stdio};
         let mut b = [0u8; 8];
@@ -2133,7 +2132,7 @@ impl Server {
         // `tar` itself refuses members that would land outside `dir`.
         // Compose sends its context gzipped, and `tar` only works that
         // out for itself when it reads a file it can seek in.
-        let unzip: &[&str] = if req.body.starts_with(&[0x1f, 0x8b]) {
+        let unzip: &[&str] = if req.body_starts_with(&[0x1f, 0x8b]) {
             &["-z"]
         } else {
             &[]
@@ -2147,7 +2146,7 @@ impl Server {
             .stderr(Stdio::piped())
             .spawn()?;
         if let Some(mut stdin) = tar.stdin.take() {
-            let _ = stdin.write_all(&req.body);
+            let _ = req.send_body(&mut stdin);
         }
         let unpacked = tar.wait_with_output()?;
         if !unpacked.status.success() {
@@ -2365,7 +2364,7 @@ impl Server {
                 .stderr(Stdio::piped())
                 .spawn()?;
             if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&req.body);
+                let _ = req.send_body(&mut stdin);
             }
             let done = child.wait_with_output()?;
             let line = match done.status.success() {
