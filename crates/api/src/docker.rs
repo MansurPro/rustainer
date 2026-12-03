@@ -628,6 +628,12 @@ impl Server {
             ("GET" | "HEAD" | "PUT", ["containers", id, "archive"]) => {
                 self.docker_archive(stream, req, id)
             }
+            ("GET", ["containers", id, "export"]) => {
+                if !self.paths.dir(id).exists() {
+                    return Some(fail(stream, 404, &format!("No such container: {id}")));
+                }
+                self.docker_tar_from(stream, &["export", id])
+            }
             ("GET", ["containers", id, "stats"]) => self.docker_stats(stream, req, id),
             ("GET", ["containers", id, "top"]) => match self.docker_top(id) {
                 Some(v) => ok(stream, 200, &v),
@@ -1627,7 +1633,6 @@ impl Server {
 
     /// `docker save`: this engine's `save`, sent as it is written.
     fn docker_save(&self, stream: &mut TcpStream, names: &[String]) -> std::io::Result<()> {
-        use std::process::Stdio;
         let store = Store::new(Store::default_root());
         if let Some(bad) = names
             .iter()
@@ -1638,13 +1643,20 @@ impl Server {
         if names.is_empty() {
             return fail(stream, 400, "no image named");
         }
+        let mut args = vec!["save"];
+        args.extend(names.iter().map(String::as_str));
+        self.docker_tar_from(stream, &args)
+    }
+
+    /// Send what a `rustainer` command writes, a tar, as it is written.
+    fn docker_tar_from(&self, stream: &mut TcpStream, args: &[&str]) -> std::io::Result<()> {
+        use std::process::Stdio;
         let mut cmd = std::process::Command::new(&self.exe);
         if let Some(root) = &self.root_arg {
             cmd.arg("--root").arg(root);
         }
         let mut child = cmd
-            .arg("save")
-            .args(names)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()?;
