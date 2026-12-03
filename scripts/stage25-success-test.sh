@@ -247,9 +247,36 @@ EOF
     check "gzipped or not" "$(D run --rm --network none bktar:2 2>&1)" "from a gzipped archive"
     # Which sentence refuses it depends on the client: a newer buildx
     # asks about the context before it asks for the build.
-    timeout -s KILL 60 "$DOCKER" build --network none -t bkurl:1 https://example.invalid/repo.git >/dev/null 2>&1
-    check "a context that is a URL is refused" "$([ $? -ne 0 ] && echo refused)" "refused"
+    timeout -s KILL 60 "$DOCKER" build --network none -t bkurl:1 https://example.invalid/context.tar.gz >/dev/null 2>&1
+    check "a context that is some other URL is refused" "$([ $? -ne 0 ] && echo refused)" "refused"
     check "and nothing is built of it" "$("$B" images 2>&1 | grep -c bkurl)" "0"
+    # A Git repository as the context: cloned by this server, at the
+    # reference asked for, with the directory asked for as the context.
+    if command -v git >/dev/null 2>&1 && git daemon -h 2>&1 | grep -q base-path; then
+        GITROOT="$SCRATCH/git"; mkdir -p "$GITROOT/work/app"
+        (
+            cd "$GITROOT/work" || exit 1
+            git init -q -b main . && git config user.email t@example.invalid && git config user.name t
+            echo "from main" > app/payload
+            printf 'FROM %s\nCOPY payload /payload\nCMD ["cat", "/payload"]\n' "$IMG" > app/Dockerfile
+            git add -A && git commit -q -m one && git tag v1
+            echo "from a later commit" > app/payload && git commit -q -am two
+            git clone -q --bare . "$GITROOT/repo.git"
+        ) >/dev/null 2>&1
+        GITPORT=$((30000 + ($$ % 9000)))
+        git daemon --base-path="$GITROOT" --export-all --reuseaddr --listen=127.0.0.1 --port="$GITPORT" "$GITROOT" >/dev/null 2>&1 &
+        GIT_PID=$!
+        sleep 1
+        timeout -s KILL 120 "$DOCKER" build --network none -t bkgit:1 "git://127.0.0.1:$GITPORT/repo.git#main:app" >/dev/null 2>&1
+        check "docker build takes a Git repository as the context" "$(D run --rm --network none bkgit:1 2>&1)" "from a later commit"
+        timeout -s KILL 120 "$DOCKER" build --network none -t bkgit:2 "git://127.0.0.1:$GITPORT/repo.git#v1:app" >/dev/null 2>&1
+        check "at the tag that was asked for" "$(D run --rm --network none bkgit:2 2>&1)" "from main"
+        contains "a directory the repository does not have is said to be missing" \
+            "$(timeout -s KILL 60 "$DOCKER" build --network none -t bkgit:3 "git://127.0.0.1:$GITPORT/repo.git#main:nosuch" 2>&1)" "has no directory"
+        kill "$GIT_PID" 2>/dev/null
+    else
+        skip "Git context assertions: no git daemon to serve a repository with"
+    fi
     if command -v python3 >/dev/null 2>&1; then
         # Something for SSH_AUTH_SOCK to name: a socket, as an agent's is.
         python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SCRATCH/agent.sock"
