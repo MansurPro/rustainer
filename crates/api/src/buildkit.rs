@@ -23,8 +23,8 @@
 //! small protobuf messages do not justify a code generator and the
 //! async runtime the usual one assumes.
 // ponytail: one frontend (dockerfile.v0), a context that is a local
-// directory or a tar archive, one exporter (the image store). Git and
-// URL contexts, named contexts, cache export and multi-platform builds are refused
+// directory, a tar archive or a Git repository, one exporter (the
+// image store). Other URL contexts, named contexts, cache export and multi-platform builds are refused
 // by name or ignored; each is an
 // option to read and a flag to pass when the builder underneath has it.
 
@@ -301,6 +301,88 @@ const ERR: u64 = 4;
 const MODE_DIR: u64 = 1 << 31;
 const MODE_SYMLINK: u64 = 1 << 27;
 const MODE_TYPE: u64 = MODE_DIR | MODE_SYMLINK | 1 << 26 | 1 << 25 | 1 << 24 | 1 << 21 | 1 << 19;
+
+/// A context that is a Git repository: `https://host/repo.git#ref:dir`,
+/// where the reference and the directory are both optional.
+struct GitContext {
+    url: String,
+    reference: String,
+    subdir: String,
+}
+
+impl GitContext {
+    /// `None` for anything that is not plainly a repository to fetch
+    /// over the network - which leaves out, on purpose, every spelling
+    /// by which `git` can be made to run a command or read a local path.
+    fn parse(context: &str) -> Option<Self> {
+        let (url, fragment) = context.split_once('#').unwrap_or((context, ""));
+        let (reference, subdir) = fragment.split_once(':').unwrap_or((fragment, ""));
+        let remote = ["https://", "http://", "git://", "ssh://"]
+            .iter()
+            .any(|scheme| url.starts_with(scheme));
+        let is_repository = url.ends_with(".git") || url.starts_with("git://");
+        let plain = |s: &str| !s.starts_with('-') && !s.contains(['\n', '\0']);
+        let inside = subdir.is_empty()
+            || Path::new(subdir)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)));
+        (remote && is_repository && plain(url) && plain(reference) && inside).then(|| Self {
+            url: url.to_owned(),
+            reference: reference.to_owned(),
+            subdir: subdir.to_owned(),
+        })
+    }
+
+    /// Clone it under `dest` with the host's `git`, and say where the
+    /// context is. Its history is not part of a context, and goes.
+    fn clone_into(&self, dest: &Path, mut log: impl FnMut(&[u8])) -> Result<PathBuf, String> {
+        use std::process::{Command, Stdio};
+        let repo = dest.join("repo");
+        let git = |args: &[&str], log: &mut dyn FnMut(&[u8])| -> Result<bool, String> {
+            let out = Command::new("git")
+                .args(args)
+                // Never a prompt: there is nobody at this end to answer.
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::null())
+                .output()
+                .map_err(|e| format!("a Git context needs `git` on this machine: {e}"))?;
+            for line in out.stderr.split_inclusive(|b| *b == b'\n') {
+                log(line);
+            }
+            Ok(out.status.success())
+        };
+        let path = repo.to_string_lossy().into_owned();
+        // A branch or a tag can be fetched alone. A commit cannot be
+        // named to `clone`, so that takes everything and checks it out.
+        let shallow: Vec<&str> = match self.reference.as_str() {
+            "" => vec!["clone", "--depth", "1", "--", &self.url, &path],
+            r => vec![
+                "clone", "--depth", "1", "--branch", r, "--", &self.url, &path,
+            ],
+        };
+        if !git(&shallow, &mut log)? {
+            let _ = std::fs::remove_dir_all(&repo);
+            let whole = git(&["clone", "--", &self.url, &path], &mut log)?
+                && (self.reference.is_empty()
+                    || git(
+                        &["-C", &path, "checkout", "--detach", &self.reference],
+                        &mut log,
+                    )?);
+            if !whole {
+                return Err(format!("could not fetch {}", self.url));
+            }
+        }
+        let _ = std::fs::remove_dir_all(repo.join(".git"));
+        let context = match self.subdir.as_str() {
+            "" => repo,
+            dir => repo.join(dir),
+        };
+        match context.is_dir() {
+            true => Ok(context),
+            false => Err(format!("{} has no directory {:?}", self.url, self.subdir)),
+        }
+    }
+}
 
 /// Fetch a context the client holds as one archive, and unpack it
 /// into `dest`: what `docker build - < context.tar` offers. The client
@@ -652,17 +734,16 @@ fn run_frontend(
     // A context is a local directory, fetched a file at a time, unless
     // it is named - and the one name understood is the client's own
     // for an archive it holds, as `docker build - < context.tar` sends.
-    let archive = match option("context").filter(|c| !c.is_empty()) {
-        None => None,
-        Some(url) => Some(
-            url.strip_prefix("http://buildkit-session/")
-                .ok_or_else(|| {
-                    format!(
-                        "rustainer's builder takes a directory or a tar archive as its context \
-                 through BuildKit's protocol, not {url}; clone or download it first"
-                    )
-                })?,
-        ),
+    let named = option("context").filter(|c| !c.is_empty());
+    let archive = named.and_then(|url| url.strip_prefix("http://buildkit-session/"));
+    let repository = match named {
+        Some(url) if archive.is_none() => Some(GitContext::parse(url).ok_or_else(|| {
+            format!(
+                "rustainer's builder takes a directory, a tar archive or a Git repository \
+                 as its context through BuildKit's protocol, not {url}; download it first"
+            )
+        })?),
+        _ => None,
     };
     let host = match std::env::consts::ARCH {
         "x86_64" => "linux/amd64",
@@ -723,15 +804,29 @@ fn run_frontend(
     };
     // An archive holds its own Dockerfile; a directory's is asked for
     // on its own, since `-f` may name one outside the context.
-    let dockerfile = match archive {
-        Some(id) => {
+    let mut context = context;
+    let dockerfile = match (archive, &repository) {
+        (Some(id), _) => {
             let v = Vertex::start(build, "[internal] load build context");
             let got = pull_archive(&session, id, &context);
             done(v, &got);
             got.map_err(|e| format!("reading the build context: {e}"))?;
             under(&context, filename)
         }
-        None => {
+        (None, Some(repo)) => {
+            let v = Vertex::start(build, &format!("[internal] load git source {}", repo.url));
+            let got = repo.clone_into(&context, |line| v.log(build, 2, line));
+            v.say(
+                build,
+                Some(now()),
+                got.as_ref().err().map_or("", String::as_str),
+            );
+            // The context is the directory the reference named, if it
+            // named one, and the Dockerfile is looked for in there.
+            context = got?;
+            under(&context, filename)
+        }
+        (None, None) => {
             let v = Vertex::start(
                 build,
                 &format!("[internal] load build definition from {filename}"),
@@ -804,7 +899,7 @@ fn run_frontend(
         }
     }
 
-    if archive.is_none() {
+    if archive.is_none() && repository.is_none() {
         let v = Vertex::start(build, "[internal] load build context");
         let got = fetch(&session, "context", None, &context);
         done(v, &got);
@@ -1232,6 +1327,32 @@ mod tests {
         drop(step);
         drop(agent);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_git_context_is_a_remote_repository_and_nothing_cleverer() {
+        let g = GitContext::parse("https://example.com/a/b.git#v1.2:docker/app").unwrap();
+        assert_eq!(
+            (g.url.as_str(), g.reference.as_str(), g.subdir.as_str()),
+            ("https://example.com/a/b.git", "v1.2", "docker/app")
+        );
+        let g = GitContext::parse("git://host/repo").unwrap();
+        assert_eq!((g.reference.as_str(), g.subdir.as_str()), ("", ""));
+        assert!(GitContext::parse("https://example.com/a/b.git#main").is_some());
+        for refused in [
+            // Not a repository, a local path, a transport that runs a command.
+            "https://example.com/context.tar.gz",
+            "/srv/repo.git",
+            "file:///srv/repo.git",
+            "ext::sh -c id.git",
+            "--upload-pack=id.git",
+            // A reference that is an option, a directory that climbs out.
+            "https://example.com/a.git#--help",
+            "https://example.com/a.git#main:../..",
+            "https://example.com/a.git#main:/etc",
+        ] {
+            assert!(GitContext::parse(refused).is_none(), "{refused}");
+        }
     }
 
     #[test]
