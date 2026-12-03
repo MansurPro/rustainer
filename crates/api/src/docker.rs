@@ -122,6 +122,32 @@ struct Wires {
 static WAITING: Mutex<BTreeMap<String, [OwnedFd; 3]>> = Mutex::new(BTreeMap::new());
 /// Live terminals by container or exec id, so a resize can find one.
 static TERMINALS: Mutex<BTreeMap<String, File>> = Mutex::new(BTreeMap::new());
+/// How many connections are reading each container's output. A `--rm`
+/// container is removed by whoever waits on it, and its logs go with
+/// it; this is how the remover knows the output has all been sent.
+static FOLLOWING: Mutex<BTreeMap<String, usize>> = Mutex::new(BTreeMap::new());
+
+/// One reader of a container's output, counted for as long as it lives.
+struct Following(String);
+
+impl Following {
+    fn start(id: &str) -> Self {
+        *locked(&FOLLOWING).entry(id.to_owned()).or_default() += 1;
+        Self(id.to_owned())
+    }
+}
+
+impl Drop for Following {
+    fn drop(&mut self) {
+        let mut all = locked(&FOLLOWING);
+        if let Some(n) = all.get_mut(&self.0) {
+            *n -= 1;
+            if *n == 0 {
+                all.remove(&self.0);
+            }
+        }
+    }
+}
 
 fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -1257,6 +1283,15 @@ impl Server {
                         .read_note(id)
                         .is_some_and(|n| n["HostConfig"]["AutoRemove"] == true)
                     {
+                        // Not while its output is still being read: a
+                        // reader sees the exit and finishes on its own,
+                        // so this is short. Bounded all the same.
+                        for _ in 0..250 {
+                            if !locked(&FOLLOWING).contains_key(id) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
                         let _ = self.capture(&["rm", "--force", id]);
                         let _ = std::fs::remove_file(self.note_path(id));
                     }
@@ -1334,6 +1369,7 @@ impl Server {
         if !self.paths.dir(id).exists() && !self.note_path(id).exists() {
             return fail(stream, 404, &format!("No such container: {id}"));
         }
+        let _reading = Following::start(id);
         let head = if req.header("upgrade").is_some() {
             "HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\
              Connection: Upgrade\r\nUpgrade: tcp\r\n\r\n"
