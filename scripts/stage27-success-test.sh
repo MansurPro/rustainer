@@ -155,6 +155,9 @@ echo "5. A container that is not running, and export"
 contains "export writes the whole filesystem: what the image had" "$(cat "$SCRATCH/export-running.txt")" "bin/busybox"
 contains "and what the container wrote" "$(cat "$SCRATCH/export-running.txt")" "data/sub/b"
 check "but nothing of what is mounted over it" "$(grep -c 'proc/self\|proc/1/' "$SCRATCH/export-running.txt")" "0"
+# Deleted from the image while it ran: a file earlier, and now a whole
+# directory. Both are records in its writable layer.
+"$B" exec box rm -r /media >/dev/null 2>&1
 "$B" stop -t 1 box >/dev/null 2>&1
 "$B" cp box:/data/sub/b "$OUT/from-stopped" >/dev/null 2>&1
 check "a stopped container's files can still be copied out" "$(cat "$OUT/from-stopped" 2>&1)" "two"
@@ -167,12 +170,44 @@ check "a symlink in a stopped container still does not lead to the host" \
     "$(cat "$OUT/stopped-through" 2>/dev/null | grep -c 'host secret')" "0"
 "$B" cp box:/data/link "$OUT/stopped-link" >/dev/null 2>&1
 check "and a symlink copied out is the symlink" "$(readlink "$OUT/stopped-link" 2>&1)" "a"
-DESC="copying into one is refused"; refused "$B" cp "$SCRATCH/src/f" box:/tmp/late
-contains "and says to start it" "$("$B" cp "$SCRATCH/src/f" box:/tmp/late 2>&1)" "not running"
 "$B" export box 2>/dev/null | "$B" import -c 'CMD ["cat", "/data/a"]' - exported:1 >/dev/null 2>&1
 check "an export imports as an image that has the container's files" \
     "$(timeout 60 "$B" run --rm --network none exported:1 2>/dev/null)" "one"
-"$B" rm --force box >/dev/null 2>&1
+
+echo
+echo "6. Copying into a container that is not running"
+"$B" cp "$SCRATCH/src/f" box:/data/late >/dev/null 2>&1
+check "a file goes into a stopped container" "$?" "0"
+"$B" cp "$SCRATCH/src/f" box:/etc/motd >/dev/null 2>&1
+"$B" cp "$SCRATCH/src" box:/media >/dev/null 2>&1
+"$B" cp "$SCRATCH/src/f" box:/data/sub >/dev/null 2>&1
+check "the copy is in what the stopped container holds" "$("$B" cp box:/data/late - 2>/dev/null | tar -xO 2>/dev/null)" "from host"
+"$B" start box >/dev/null 2>&1
+sleep 0.5
+check "and is there when it is started" "$("$B" exec box cat /data/late 2>&1)" "from host"
+check "a file put where one was deleted is the new file" "$("$B" exec box cat /etc/motd 2>&1)" "from host"
+check "a directory put where one was deleted has only what was copied" \
+    "$("$B" exec box ls /media 2>&1 | tr '\n' ' ')" "deep f secret "
+check "a file added to a directory joins what was there" "$("$B" exec box ls /data/sub 2>&1 | tr '\n' ' ')" "b f "
+check "and the image's own files are still under it all" "$("$B" exec box sh -c 'test -x /bin/busybox && echo there' 2>&1)" "there"
+
+echo
+echo "7. Another name"
+DESC="a running container is not renamed"; refused "$B" rename box crate
+contains "and is told how" "$("$B" rename box crate 2>&1)" "stop it"
+"$B" stop -t 1 box >/dev/null 2>&1
+check "a stopped one is" "$("$B" rename box crate 2>&1)" "crate"
+check "ps knows it by the new name and not the old" \
+    "$("$B" ps -a 2>&1 | awk '$1 == "crate" || $1 == "box" { print $1 }' | tr '\n' ' ')" "crate "
+"$B" start crate >/dev/null 2>&1
+sleep 0.5
+check "it starts under the new name, with its files" "$("$B" exec crate cat /data/late 2>&1)" "from host"
+"$B" stop -t 1 crate >/dev/null 2>&1
+"$B" run -d --name other --network none "$IMG" sleep 300 >/dev/null 2>&1
+DESC="a name already taken is refused"; refused "$B" rename crate other
+"$B" rm --force other >/dev/null 2>&1
+"$B" rm --force crate >/dev/null 2>&1
+check "and removing it under the new name leaves nothing" "$("$B" ps -a 2>&1 | tail -n +2 | wc -l | tr -d ' ')" "0"
 
 echo
 echo "$PASS passed, $FAIL failed, $SKIP skipped"

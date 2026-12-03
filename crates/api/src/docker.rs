@@ -606,15 +606,16 @@ impl Server {
                         &format!("the name \"/{new}\" is already in use"),
                     )
                 } else if self.paths.dir(id).exists() {
-                    // ponytail: a started container's name is its id, in
-                    // its cgroup, its network lease and its peers' hosts
-                    // files. Renaming one is a migration; nothing has
-                    // asked for it yet.
-                    fail(
-                        stream,
-                        501,
-                        "rustainer renames a container only before it is started",
-                    )
+                    // Started once: the engine's own rename, which
+                    // refuses a container that is running and says why.
+                    let (code, _, err) = self.capture(&["rename", id, new]);
+                    match code {
+                        0 => {
+                            let _ = std::fs::rename(self.note_path(id), self.note_path(new));
+                            empty(stream, 204)
+                        }
+                        _ => fail(stream, 409, &String::from_utf8_lossy(&err)),
+                    }
                 } else if std::fs::rename(self.note_path(id), self.note_path(new)).is_ok() {
                     empty(stream, 204)
                 } else {

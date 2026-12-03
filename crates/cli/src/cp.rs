@@ -18,9 +18,11 @@
 //! from one is done over its layers in user space, the way a build's
 //! `COPY --from` reads an image: symlinks are followed by hand, inside
 //! the layers, and never by the kernel.
-// ponytail: nothing is copied INTO a container that is not running.
-// That is a write to its upper layer through paths its lower layers
-// may redirect; start the container, or mount it, when it is wanted.
+//!
+//! Writing into one is a write to its upper layer, done with the same
+//! care an overlay takes: a file put where a deletion was recorded
+//! replaces the record, and a directory put there is marked opaque, so
+//! that what was deleted beneath it stays deleted.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -239,11 +241,8 @@ pub fn cmd_cp(paths: &Paths, root: Option<&Path>, a: CpArgs) -> Result<ExitCode>
             pack(&p, &top_name(&p), std::io::stdout().lock())
                 .with_context(|| format!("reading {path} in {id}"))?;
         }
-        (None, Some((id, _))) if !running(paths, id) => {
-            bail!(
-                "{id} is not running, and files are only copied into a running container; \
-                 start it first"
-            )
+        (None, Some((id, path))) if a.src == "-" && !running(paths, id) => {
+            into_stopped(paths, id, path)?;
         }
         (None, Some((id, path))) if a.src == "-" => {
             enter(id)?;
@@ -260,6 +259,114 @@ pub fn cmd_cp(paths: &Paths, root: Option<&Path>, a: CpArgs) -> Result<ExitCode>
         (None, Some((id, path))) => from_host(root, Path::new(&a.src), id, path)?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// Unpack the tar on standard input into directory `path` of a
+/// container that is not running, by writing its upper layer.
+fn into_stopped(paths: &Paths, id: &str, path: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Component;
+    let mut all = layers_of(paths, id)?;
+    let cfg = rustainer_core::supervise::Config::load(paths, id)?;
+    if all.len() == cfg.layers.len() {
+        bail!("{id} has no writable layer to copy into");
+    }
+    // Held while its files are changed: a start in the middle would
+    // mount a layer that is half written.
+    let _lock = rustainer_core::state::Lock::acquire(&paths.lock_file(id))
+        .context("locking the container")?;
+    if running(paths, id) {
+        bail!("{id} was started meanwhile; copy again");
+    }
+    let rel = crate::build::follow(&all, Path::new(path.trim_start_matches('/')));
+    let plain = rel.components().all(|c| matches!(c, Component::Normal(_)));
+    if !plain || !(rel.as_os_str().is_empty() || crate::build::is_dir_in(&all, &rel)) {
+        bail!("{path} is not a directory in {id}");
+    }
+    let upper = all.pop().unwrap_or_default();
+    // The directory itself, made real in the upper layer: the merged
+    // view says it is a directory, so nothing in this layer denies it,
+    // and a plain directory here merges with the ones below.
+    let mut at = upper.clone();
+    let mut seen = PathBuf::new();
+    for c in rel.components() {
+        at.push(c);
+        seen.push(c);
+        if !std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir()) {
+            std::fs::create_dir(&at).with_context(|| format!("making {}", at.display()))?;
+            if let Some(below) = crate::build::visible(&all, &seen).first()
+                && let Ok(m) = std::fs::symlink_metadata(below)
+            {
+                let _ = std::fs::set_permissions(&at, std::fs::Permissions::from_mode(m.mode()));
+                let _ = std::os::unix::fs::lchown(&at, Some(m.uid()), Some(m.gid()));
+            }
+        }
+    }
+    // Unpacked beside the upper layer, on its filesystem, so each file
+    // then moves into place by a rename; `unpack` keeps the archive's
+    // names inside the directory it is given.
+    struct Gone(PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let staging = Gone(upper.with_file_name(format!("cp-in-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&staging.0);
+    std::fs::create_dir(&staging.0)?;
+    let mut ar = tar::Archive::new(std::io::stdin().lock());
+    ar.set_preserve_permissions(true);
+    ar.unpack(&staging.0).context("unpacking what was sent")?;
+    // Which spelling this user's overlay mounts read.
+    let every_id = std::fs::read_to_string("/proc/self/uid_map")
+        .is_ok_and(|m| m.split_whitespace().collect::<Vec<_>>() == ["0", "0", "4294967295"]);
+    let opaque = if every_id {
+        c"trusted.overlay.opaque"
+    } else {
+        c"user.overlay.opaque"
+    };
+    place(&staging.0, &at, &rel, opaque).with_context(|| format!("writing to {path} in {id}"))
+}
+
+/// Move everything under `from` into `to`, a directory of an overlay's
+/// upper layer, as the overlay itself would have written it.
+fn place(from: &Path, to: &Path, rel: &Path, opaque: &std::ffi::CStr) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (src, dst, child) = (e.path(), to.join(e.file_name()), rel.join(e.file_name()));
+        let coming = std::fs::symlink_metadata(&src)?;
+        let there = std::fs::symlink_metadata(&dst).ok();
+        if coming.is_dir() {
+            if !there.as_ref().is_some_and(std::fs::Metadata::is_dir) {
+                // Something of this layer stood here: a file, or the
+                // record of a deletion. Either hid whatever directory
+                // the layers below have at this name, and it must stay
+                // hidden - or deleted files come back inside the new one.
+                let hid = there.is_some();
+                if hid {
+                    std::fs::remove_file(&dst)?;
+                }
+                std::fs::create_dir(&dst)?;
+                std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(coming.mode()))?;
+                if hid {
+                    rustix::fs::setxattr(&dst, opaque, b"y", rustix::fs::XattrFlags::empty())
+                        .with_context(|| format!("marking /{} opaque", child.display()))?;
+                }
+            }
+            place(&src, &dst, &child, opaque)?;
+        } else {
+            match &there {
+                Some(m) if m.is_dir() => {
+                    bail!("/{} is a directory in the container", child.display())
+                }
+                Some(_) => std::fs::remove_file(&dst)?,
+                None => {}
+            }
+            std::fs::rename(&src, &dst)?;
+        }
+    }
+    Ok(())
 }
 
 /// A tar of `path`, under the name `name`. Symlinks go in as symlinks.
