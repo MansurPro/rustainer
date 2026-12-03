@@ -270,6 +270,11 @@ check "and one in, under the name asked for" "$(D exec box cat /tmp/renamed 2>&1
 D cp "$SCRATCH/share" box:/tmp >/dev/null 2>&1
 check "and a directory" "$(D exec box cat /tmp/share/f 2>&1)" "from the host"
 contains "a path that is not there is Docker's own error" "$(D cp box:/nosuch "$SCRATCH/x" 2>&1)" "Could not find the file"
+STATS=$(D exec -d box sh -c 'while true; do :; done' >/dev/null 2>&1; sleep 0.3; timeout -s KILL 30 "$DOCKER" stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' box 2>&1)
+contains "docker stats --no-stream names the container" "$STATS" "box "
+check "with a CPU share that is a number, and not nothing while it spins" \
+    "$(echo "$STATS" | awk '{ sub("%", "", $2); print ($2 + 0 > 1) ? "busy" : "idle:" $2 }')" "busy"
+check "and memory that is not zero" "$(echo "$STATS" | awk '{ print ($3 ~ /^0B/) ? "zero" : "some" }')" "some"
 PAUSED=$(D pause box 2>&1)
 if echo "$PAUSED" | grep -q "no cgroup of its own"; then
     skip "docker pause: this user's containers have no cgroup of their own to freeze"

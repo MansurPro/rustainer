@@ -627,6 +627,7 @@ impl Server {
             ("GET" | "HEAD" | "PUT", ["containers", id, "archive"]) => {
                 self.docker_archive(stream, req, id)
             }
+            ("GET", ["containers", id, "stats"]) => self.docker_stats(stream, req, id),
             ("GET", ["containers", id, "top"]) => match self.docker_top(id) {
                 Some(v) => ok(stream, 200, &v),
                 None => fail(stream, 409, &format!("container {id} is not running")),
@@ -1629,6 +1630,110 @@ impl Server {
         )?;
         stream.write_all(&body)?;
         stream.flush()
+    }
+
+    /// One sample of a container's counters, in Docker's shape. The
+    /// CPU numbers are cumulative; a client makes a percentage from two
+    /// samples, this one and the one before it, which travels with it.
+    fn docker_sample(&self, id: &str, before: Option<&Value>) -> Value {
+        let s = self.stats(id);
+        // Every CPU's time, in nanoseconds: the first line of
+        // /proc/stat, in ticks of a hundredth of a second.
+        let system: u64 = std::fs::read_to_string("/proc/stat")
+            .ok()
+            .and_then(|t| {
+                t.lines().next().map(|l| {
+                    l.split_whitespace()
+                        .skip(1)
+                        .filter_map(|v| v.parse::<u64>().ok())
+                        .sum::<u64>()
+                })
+            })
+            .unwrap_or(0)
+            * 10_000_000;
+        let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let cpu = json!({
+            "cpu_usage": { "total_usage": s["cpu_usec"].as_u64().unwrap_or(0) * 1000 },
+            "system_cpu_usage": system,
+            "online_cpus": cpus,
+        });
+        // What the cgroup is charged when the memory controller is on,
+        // and the sum of its processes' resident memory when it is not.
+        let memory = s["memory_current"].as_u64().or(s["memory_rss"].as_u64());
+        // No limit reads `max`; Docker then shows the machine's memory.
+        let limit = s["memory_max"]
+            .as_str()
+            .and_then(|m| m.parse::<u64>().ok())
+            .or_else(|| {
+                let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+                let kb = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+                Some(kb.split_whitespace().next()?.parse::<u64>().ok()? * 1024)
+            });
+        let now = rfc3339(rustainer_core::state::now());
+        json!({
+            "read": now,
+            "preread": before.map_or(json!("0001-01-01T00:00:00Z"), |b| b["read"].clone()),
+            "name": format!("/{id}"),
+            "id": docker_id(id, self.read_note(id).as_ref()),
+            "cpu_stats": cpu,
+            "precpu_stats": before.map_or(json!({}), |b| b["cpu_stats"].clone()),
+            "memory_stats": { "usage": memory.unwrap_or(0), "limit": limit.unwrap_or(0), "stats": {} },
+            "pids_stats": { "current": s["pids_current"].as_u64().unwrap_or(0) },
+            "networks": { "eth0": {
+                "rx_bytes": s["net_rx"].as_u64().unwrap_or(0),
+                "tx_bytes": s["net_tx"].as_u64().unwrap_or(0),
+            } },
+            "blkio_stats": { "io_service_bytes_recursive": [
+                { "major": 0, "minor": 0, "op": "read", "value": s["io_read"].as_u64().unwrap_or(0) },
+                { "major": 0, "minor": 0, "op": "write", "value": s["io_write"].as_u64().unwrap_or(0) },
+            ] },
+        })
+    }
+
+    /// `docker stats`: a sample a second for as long as the client
+    /// listens, or one and done.
+    fn docker_stats(
+        &self,
+        stream: &mut TcpStream,
+        req: &http::Request,
+        id: &str,
+    ) -> std::io::Result<()> {
+        if !self.paths.dir(id).exists() {
+            return fail(stream, 404, &format!("No such container: {id}"));
+        }
+        let first = self.docker_sample(id, None);
+        if truthy(req.param("one-shot")) {
+            return ok(stream, 200, &first);
+        }
+        let follow = req.param("stream").is_none_or(|v| truthy(Some(v)));
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\n\
+                 Content-Type: application/json\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )?;
+        let mut before = first;
+        loop {
+            // The pause is a read with a deadline, so a client that
+            // has gone is noticed here and not a second later.
+            stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+            match stream.read(&mut [0u8; 1]) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                _ => return Ok(()),
+            }
+            let now = self.docker_sample(id, Some(&before));
+            stream.write_all(format!("{now}\n").as_bytes())?;
+            stream.flush()?;
+            if !follow {
+                return Ok(());
+            }
+            before = now;
+        }
     }
 
     /// `docker top`: what runs in the container, read from `/proc` by
