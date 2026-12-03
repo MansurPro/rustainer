@@ -245,8 +245,11 @@ EOF
     echo "from a gzipped archive" > "$SCRATCH/tarctx/payload"
     tar -cz -C "$SCRATCH/tarctx" . | timeout -s KILL 120 "$DOCKER" build --network none -t bktar:2 - >/dev/null 2>&1
     check "gzipped or not" "$(D run --rm --network none bktar:2 2>&1)" "from a gzipped archive"
-    contains "a context that is a URL is refused, and says what would work" \
-        "$(timeout -s KILL 60 "$DOCKER" build --network none -t bkurl:1 https://example.invalid/repo.git 2>&1)" "clone or download it first"
+    # Which sentence refuses it depends on the client: a newer buildx
+    # asks about the context before it asks for the build.
+    timeout -s KILL 60 "$DOCKER" build --network none -t bkurl:1 https://example.invalid/repo.git >/dev/null 2>&1
+    check "a context that is a URL is refused" "$([ $? -ne 0 ] && echo refused)" "refused"
+    check "and nothing is built of it" "$("$B" images 2>&1 | grep -c bkurl)" "0"
     if command -v python3 >/dev/null 2>&1; then
         # Something for SSH_AUTH_SOCK to name: a socket, as an agent's is.
         python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$SCRATCH/agent.sock"
