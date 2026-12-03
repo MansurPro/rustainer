@@ -1,6 +1,6 @@
 [package]
 name = "rustainer-core"
-version = "0.1.0"
+version = "0.2.0"
 description = "Container runtime core: the process that calls clone3 and everything reachable from it."
 edition.workspace = true
 rust-version.workspace = true
