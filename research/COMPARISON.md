@@ -480,9 +480,10 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   process that copies bytes, which costs a hop and cannot preserve the client
   address.
 - **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
-- **`diff`, `export`/`import`.** `load` reads OCI image layouts
+- **`diff`, `export`.** `load` reads OCI image layouts
   (`rustainer save`, Docker 25 and later), not the older Docker
-  archive format. `commit` takes no `--change`. (`top` and `stats` are answered
+  archive format. `commit --change` and `import --change` take CMD,
+  ENTRYPOINT, ENV, WORKDIR, USER, LABEL and STOPSIGNAL. (`top` is answered
   through the Docker API only. `cp` works on running containers only,
   and `pause` only where the container has a cgroup of its own, which
   an unprivileged user without delegation does not.)

@@ -73,7 +73,7 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
   `build`, `down`.
 - **GPUs and models.** `--gpus all` through CDI or the NVIDIA tools; local
   LLM serving with `rustainer model run`, on the Mac's GPU too.
-- **Everything else you expect.** Volumes, `exec`, `cp`, `pause`, `commit`, `save`/`load`,
+- **Everything else you expect.** Volumes, `exec`, `cp`, `pause`, `stats`, `commit`, `save`/`load`, `import`,
   `-it` terminals, restart
   policies, healthchecks, logs, an event log, `push`, a local web UI.
 
@@ -136,7 +136,7 @@ is easier to reason about once the process model is not also in question.
 | 25 | The Docker Engine API - the real `docker` CLI drives this engine | **Done** |
 | 26 | Docker Compose itself, unmodified, drives this engine | **Done** |
 | 27 | `pause`, and `cp` done from inside the container | **Done** |
-| 28 | `commit`, `save` and `load`, exchanged with Docker | **Done** |
+| 28 | `commit`, `save`, `load` and `import`, exchanged with Docker | **Done** |
 
 The eleven-stage ladder of `research/pass-2/RND.md` §17 is complete.
 Stages 12 onwards are the additive work §19 held back until the mechanisms

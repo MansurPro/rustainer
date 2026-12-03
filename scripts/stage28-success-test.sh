@@ -120,7 +120,30 @@ DESC="a file that is no archive is refused"; refused "$B" load -i "$SCRATCH/junk
 "$B" load -i "$AR" >/dev/null 2>&1
 
 echo
-echo "5. To Docker and back"
+echo "5. Changing the configuration, and importing a filesystem"
+"$B" run -d --name box --network none "$IMG" sleep 300 >/dev/null 2>&1
+"$B" commit -c 'CMD ["sh", "-c", "echo $GREETING from $(pwd)"]' -c 'ENV GREETING=hello' -c 'WORKDIR /tmp' box changed:1 >/dev/null 2>&1
+check "commit --change sets the command, environment and directory" "$(R changed:1)" "hello from /tmp"
+DESC="a change that would run something is refused"; refused "$B" commit -c 'RUN touch /x' box changed:2
+"$B" rm --force box >/dev/null 2>&1
+# A root filesystem to import: the base image's own layer, which for a
+# one-layer image is exactly that.
+mkdir -p "$SCRATCH/layout"; "$B" save "$IMG" 2>/dev/null | tar -x -C "$SCRATCH/layout" 2>/dev/null
+LAYER="$SCRATCH/layout/blobs/sha256/$(ls -S "$SCRATCH/layout/blobs/sha256" | head -1)"
+gzip -dc "$LAYER" 2>/dev/null | "$B" import -c 'CMD ["sh", "-c", "echo imported and running"]' - imported:1 >/dev/null 2>&1
+contains "import makes an image of a tar of a filesystem" "$("$B" images 2>&1)" "imported"
+check "which runs, with the command it was given" "$(R imported:1)" "imported and running"
+check "and holds the files the tar held" "$(R imported:1 sh -c 'test -x /bin/busybox && echo there')" "there"
+"$B" stats --no-stream >/dev/null 2>&1
+check "stats --no-stream gives one reading and returns" "$?" "0"
+"$B" run -d --name busy --network none "$IMG" sh -c 'while true; do :; done' >/dev/null 2>&1
+contains "and names what is running" "$(timeout 30 "$B" stats --no-stream 2>&1)" "busy"
+check "with a CPU share that shows it working" \
+    "$(timeout 30 "$B" stats --no-stream busy 2>&1 | awk '$1 == "busy" { print ($2 + 0 > 1) ? "busy" : "idle:" $2 }')" "busy"
+"$B" rm --force busy >/dev/null 2>&1
+
+echo
+echo "6. To Docker and back"
 if (unset DOCKER_HOST; docker info >/dev/null 2>&1); then
     NAME="rustainer-stage28-$$"
     "$B" commit "$( "$B" run -d --network none snap:1 sleep 30 2>/dev/null | tail -1)" "$NAME:1" >/dev/null 2>&1

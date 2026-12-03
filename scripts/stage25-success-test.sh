@@ -292,12 +292,20 @@ D run -d --name box --network none "$IMG" sh -c 'echo made > /made; sleep 300' >
 sleep 0.5
 contains "docker commit makes an image of a container" "$(D commit box apisnap:1 2>&1)" "sha256:"
 check "which runs, with what the container wrote" "$(D run --rm --network none apisnap:1 cat /made 2>&1)" "made"
+D commit -c 'CMD ["cat", "/made"]' box apisnap:2 >/dev/null 2>&1
+check "docker commit --change sets the image's command" "$(D run --rm --network none apisnap:2 2>&1)" "made"
 D rm -f box >/dev/null 2>&1
 timeout -s KILL 60 "$DOCKER" save -o "$SCRATCH/api.tar" apisnap:1 >/dev/null 2>&1
 contains "docker save writes an archive of it" "$(tar -tf "$SCRATCH/api.tar" 2>&1)" "index.json"
 D rmi apisnap:1 >/dev/null 2>&1
 contains "docker load brings it back" "$(timeout -s KILL 60 "$DOCKER" load -i "$SCRATCH/api.tar" 2>&1)" "Loaded image"
 check "and it runs again" "$(D run --rm --network none apisnap:1 cat /made 2>&1)" "made"
+# A filesystem to import: the base image's own layer.
+mkdir -p "$SCRATCH/layout"; "$B" save "$IMG" 2>/dev/null | tar -x -C "$SCRATCH/layout" 2>/dev/null
+gzip -dc "$SCRATCH/layout/blobs/sha256/$(ls -S "$SCRATCH/layout/blobs/sha256" | head -1)" > "$SCRATCH/rootfs.tar" 2>/dev/null
+timeout -s KILL 60 "$DOCKER" import "$SCRATCH/rootfs.tar" apiimported:1 >/dev/null 2>&1
+check "docker import makes an image of a filesystem, and it runs" \
+    "$(D run --rm --network none apiimported:1 sh -c 'echo imported' 2>&1)" "imported"
 
 echo
 echo "12. What is not there says so"

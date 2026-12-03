@@ -715,7 +715,18 @@ impl Server {
                 if !is_name(&image) {
                     return Some(fail(stream, 400, "a name for the image is required"));
                 }
-                let (code, out, err) = self.capture(&["commit", &name, &image]);
+                // `--change=...` as one word each: an instruction is
+                // free text, and must not be read as a flag.
+                let changes: Vec<String> = req
+                    .query
+                    .split('&')
+                    .filter_map(|kv| kv.strip_prefix("changes="))
+                    .map(|c| format!("--change={}", http::percent_decode(c)))
+                    .collect();
+                let mut args = vec!["commit"];
+                args.extend(changes.iter().map(String::as_str));
+                args.extend([name.as_str(), image.as_str()]);
+                let (code, out, err) = self.capture(&args);
                 match code {
                     0 => ok(
                         stream,
@@ -2316,6 +2327,49 @@ impl Server {
     }
 
     fn docker_pull(&self, stream: &mut TcpStream, req: &http::Request) -> std::io::Result<()> {
+        // `docker import`: the body is a root filesystem, not a name.
+        if req.param("fromSrc").as_deref() == Some("-") {
+            use std::process::Stdio;
+            let name = match (req.param("repo"), req.param("tag")) {
+                (Some(r), Some(t)) if !t.is_empty() => format!("{r}:{t}"),
+                (Some(r), _) => r,
+                _ => String::new(),
+            };
+            if !is_name(&name) {
+                return fail(
+                    stream,
+                    400,
+                    "this engine imports only under a name: docker import FILE NAME",
+                );
+            }
+            let mut cmd = std::process::Command::new(&self.exe);
+            if let Some(root) = &self.root_arg {
+                cmd.arg("--root").arg(root);
+            }
+            let mut child = cmd
+                .args(["import", "-", &name])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&req.body);
+            }
+            let done = child.wait_with_output()?;
+            let line = match done.status.success() {
+                true => json!({ "status": String::from_utf8_lossy(&done.stdout).trim() }),
+                false => {
+                    let why = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+                    json!({ "errorDetail": { "message": why }, "error": why })
+                }
+            };
+            return send(
+                stream,
+                200,
+                "application/json",
+                format!("{line}\n").as_bytes(),
+            );
+        }
         let Some(image) = req.param("fromImage").filter(|i| !i.is_empty()) else {
             return fail(stream, 400, "fromImage is required");
         };
