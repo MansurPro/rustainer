@@ -269,6 +269,13 @@ D cp "$SCRATCH/cp-in" box:/tmp/renamed >/dev/null 2>&1
 check "and one in, under the name asked for" "$(D exec box cat /tmp/renamed 2>&1)" "from outside"
 D cp "$SCRATCH/share" box:/tmp >/dev/null 2>&1
 check "and a directory" "$(D exec box cat /tmp/share/f 2>&1)" "from the host"
+# Larger than the server holds in memory, and not compressible.
+dd if=/dev/urandom of="$SCRATCH/big" bs=1M count=70 2>/dev/null
+timeout -s KILL 120 "$DOCKER" cp "$SCRATCH/big" box:/tmp/big >/dev/null 2>&1
+check "docker cp carries in a file larger than this server keeps in memory" \
+    "$(D exec box sh -c 'wc -c < /tmp/big' 2>&1)" "73400320"
+check "and leaves no copy of it lying about" "$(ls "${TMPDIR:-/tmp}" | grep -c rustainer-upload)" "0"
+rm -f "$SCRATCH/big"; D exec box rm /tmp/big >/dev/null 2>&1
 contains "a path that is not there is Docker's own error" "$(D cp box:/nosuch "$SCRATCH/x" 2>&1)" "Could not find the file"
 STATS=$(D exec -d box sh -c 'while true; do :; done' >/dev/null 2>&1; sleep 0.3; timeout -s KILL 30 "$DOCKER" stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' box 2>&1)
 contains "docker stats --no-stream names the container" "$STATS" "box "

@@ -481,7 +481,7 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   address.
 - **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
 - **`diff`.** `load` reads OCI image layouts (`rustainer save`, Docker
-  25 and later), not the older Docker archive format. `commit --change`
+  25 and later) and Docker's older archive format. `commit --change`
   and `import --change` take CMD, ENTRYPOINT, ENV, WORKDIR, USER, LABEL
   and STOPSIGNAL. `cp` reads from a stopped container but writes only
   into a running one. `top` is answered through the Docker API only.

@@ -925,6 +925,110 @@ impl Store {
         tar.finish().map_err(io("finishing the archive", "archive"))
     }
 
+    /// The archive Docker wrote before it wrote OCI layouts: a
+    /// `manifest.json` naming a config file and one plain tar a layer.
+    /// Nothing in it carries a digest, so the digests are taken here,
+    /// and what vouches for a layer is the config's own `diff_ids`,
+    /// checked as each is extracted.
+    fn load_legacy(&self, dir: &Path) -> Result<Vec<String>, Error> {
+        let not_one = || {
+            Error::Reference(
+                "not an image archive: it has neither an index.json nor a manifest.json".into(),
+            )
+        };
+        let listing = std::fs::read(dir.join("manifest.json")).map_err(|_| not_one())?;
+        let listing: serde_json::Value = serde_json::from_slice(&listing).map_err(|_| not_one())?;
+        // A name in the archive is a path under it and nowhere else.
+        let inside = |name: &str| -> Result<Vec<u8>, Error> {
+            let p = Path::new(name);
+            let plain = p
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)));
+            if !plain {
+                return Err(Error::Reference(format!(
+                    "{name:?} is not a path inside the archive"
+                )));
+            }
+            let path = dir.join(p);
+            // Nor a link out of it, which `tar` would have happily made.
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.is_file()) {
+                return Err(Error::Reference(format!(
+                    "{name:?} is not a file in the archive"
+                )));
+            }
+            std::fs::read(&path).map_err(io("reading the archive", &path))
+        };
+        let keep = |bytes: &[u8], media: &str| -> Result<registry::Descriptor, Error> {
+            let digest = sha256_hex(bytes);
+            let to = self.blob_path(&digest);
+            if !to.exists() {
+                std::fs::write(&to, bytes).map_err(io("writing a blob", &to))?;
+            }
+            Ok(registry::Descriptor {
+                media_type: media.into(),
+                digest,
+                size: bytes.len() as u64,
+                platform: None,
+            })
+        };
+        let mut loaded = Vec::new();
+        for image in listing.as_array().into_iter().flatten() {
+            let config = inside(image["Config"].as_str().unwrap_or(""))?;
+            let wanted: Vec<String> = serde_json::from_slice::<serde_json::Value>(&config)
+                .ok()
+                .and_then(|c| serde_json::from_value(c["rootfs"]["diff_ids"].clone()).ok())
+                .unwrap_or_default();
+            let mut layers = Vec::new();
+            for (i, l) in image["Layers"].as_array().into_iter().flatten().enumerate() {
+                let name = l.as_str().unwrap_or("");
+                let bytes = inside(name)?;
+                // Checked here and not left to extraction, which skips
+                // a layer the store already has - and would then never
+                // look at what this archive calls that layer.
+                let actual = if bytes.starts_with(&[0x1f, 0x8b]) {
+                    let mut plain = Vec::new();
+                    std::io::Read::read_to_end(
+                        &mut flate2::read::GzDecoder::new(&bytes[..]),
+                        &mut plain,
+                    )
+                    .map_err(io("reading a layer", name))?;
+                    sha256_hex(&plain)
+                } else {
+                    sha256_hex(&bytes)
+                };
+                if wanted.get(i) != Some(&actual) {
+                    return Err(Error::Reference(format!(
+                        "layer {name} of the archive is not what its config says it is"
+                    )));
+                }
+                layers.push(keep(&bytes, "application/vnd.oci.image.layer.v1.tar")?);
+            }
+            if layers.len() != wanted.len() {
+                return Err(Error::Reference(
+                    "the archive's config and its layers do not agree on how many there are".into(),
+                ));
+            }
+            let manifest = registry::Manifest {
+                schema_version: 2,
+                media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                config: keep(&config, "application/vnd.oci.image.config.v1+json")?,
+                layers,
+            };
+            let digest = sha256_hex(&serde_json::to_vec(&manifest).unwrap_or_default());
+            for tag in image["RepoTags"].as_array().into_iter().flatten() {
+                let Some(name) = tag.as_str() else { continue };
+                let r = Reference::parse(name).map_err(Error::Reference)?;
+                let mut client = Client::for_reading(&r);
+                self.install(&mut client, &r, manifest.clone(), digest.clone(), false)?;
+                loaded.push(r.to_string());
+            }
+        }
+        if loaded.is_empty() {
+            return Err(Error::Reference("the archive names no images".into()));
+        }
+        Ok(loaded)
+    }
+
     /// Take in the images of an unpacked OCI image layout, as `save`
     /// writes and as Docker 25 and later do. Every blob is checked
     /// against its digest before it is believed, exactly as if it had
@@ -956,13 +1060,9 @@ impl Store {
                 }
             })
         };
-        let index = std::fs::read(dir.join("index.json")).map_err(|_| {
-            Error::Reference(
-                "not an image archive this engine can load: it has no index.json. \
-                 Archives from `rustainer save` and from Docker 25 or later have one."
-                    .into(),
-            )
-        })?;
+        let Ok(index) = std::fs::read(dir.join("index.json")) else {
+            return self.load_legacy(dir);
+        };
         let index = parse("the archive's index", &index)?;
         let mut loaded = Vec::new();
         for m in index["manifests"].as_array().into_iter().flatten() {

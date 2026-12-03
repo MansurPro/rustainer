@@ -30,9 +30,14 @@ pub const MAX_BODY: usize = 1024 * 1024;
 /// The limit for the two requests whose body IS a file: saving one, and
 /// importing a volume. Everything else is a small JSON document and
 /// keeps the small limit.
-// ponytail: buffered in memory, so this is also the most one upload can
-// cost; stream to the CLI's stdin if anyone needs archives beyond it.
+// Buffered in memory, so this is also the most one such upload can
+// cost. The Docker API's archives go past it, to a file: `MAX_SPILL`.
 pub const MAX_UPLOAD: usize = 64 * 1024 * 1024;
+/// The most one of the Docker API's archives may be: an image to
+/// load, a build context, files to copy in. Past [`MAX_UPLOAD`] such a
+/// body is written to a file as it arrives rather than held in memory,
+/// because an image is routinely larger than any buffer worth keeping.
+pub const MAX_SPILL: u64 = 16 * 1024 * 1024 * 1024;
 /// How long a connection may stay silent before we give up on it.
 pub const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -45,9 +50,61 @@ pub struct Request {
     pub body: Vec<u8>,
     /// Header names, lower-cased, with their values.
     pub headers: Vec<(String, String)>,
+    /// Where the body is when it was too large to hold: `body` is then
+    /// empty. Only ever set for the Docker API's archive uploads.
+    pub spill: Option<Spill>,
+}
+
+/// A body kept in a file, which goes when the request does.
+pub struct Spill(std::path::PathBuf);
+
+impl Spill {
+    fn create() -> std::io::Result<(Self, std::fs::File)> {
+        use std::os::unix::fs::OpenOptionsExt;
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("rustainer-upload-{}-{n}", std::process::id()));
+        // Ours alone and new: the name is guessable, the file is not
+        // one somebody else can have put there.
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        Ok((Self(path), file))
+    }
+}
+
+impl Drop for Spill {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 impl Request {
+    /// Write the body to `to`, from wherever it was put.
+    pub fn send_body(&self, to: &mut impl Write) -> std::io::Result<()> {
+        match &self.spill {
+            Some(s) => std::io::copy(&mut std::fs::File::open(&s.0)?, to).map(drop),
+            None => to.write_all(&self.body),
+        }
+    }
+
+    /// Whether the body begins with these bytes.
+    pub fn body_starts_with(&self, magic: &[u8]) -> bool {
+        match &self.spill {
+            Some(s) => {
+                let mut head = vec![0u8; magic.len()];
+                std::fs::File::open(&s.0)
+                    .and_then(|mut f| f.read_exact(&mut head))
+                    .is_ok()
+                    && head == magic
+            }
+            None => self.body.starts_with(magic),
+        }
+    }
+
     /// A header's value, by lower-case name.
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -164,9 +221,26 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, Error> {
                 || path_only.ends_with("/images/load")
                 || path_only.ends_with("/images/create")));
     let limit = if is_upload { MAX_UPLOAD } else { MAX_BODY };
+    // The Docker API's archives, and only those, may go to a file: the
+    // handlers for them read the body through `send_body`.
+    let may_spill = (method == "POST"
+        && ["/build", "/images/load", "/images/create"]
+            .iter()
+            .any(|p| path_only.ends_with(p)))
+        || (method == "PUT" && path_only.ends_with("/archive"));
+    let mut spill: Option<(Spill, std::fs::File)> = None;
     if content_length > limit {
-        return Err(Error::BodyTooLarge);
+        if !may_spill || content_length as u64 > MAX_SPILL {
+            return Err(Error::BodyTooLarge);
+        }
+        let (s, mut f) = Spill::create()?;
+        let copied = std::io::copy(&mut r.by_ref().take(content_length as u64), &mut f)?;
+        if copied != content_length as u64 {
+            return Err(Error::Malformed);
+        }
+        spill = Some((s, f));
     }
+    let content_length = if spill.is_some() { 0 } else { content_length };
     let chunked = headers
         .iter()
         .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"));
@@ -179,12 +253,28 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, Error> {
             r.by_ref().take(MAX_LINE as u64).read_line(&mut line)?;
             let size = line.split(';').next().unwrap_or("").trim();
             let size = usize::from_str_radix(size, 16).map_err(|_| Error::Malformed)?;
-            if body.len() + size > limit {
-                return Err(Error::BodyTooLarge);
+            if let Some((_, f)) = &mut spill {
+                let so_far = f.metadata()?.len();
+                if so_far + size as u64 > MAX_SPILL {
+                    return Err(Error::BodyTooLarge);
+                }
+                std::io::copy(&mut r.by_ref().take(size as u64), f)?;
+            } else if body.len() + size > limit {
+                if !may_spill {
+                    return Err(Error::BodyTooLarge);
+                }
+                // Too much to hold: what has arrived goes to a file,
+                // and the rest follows it there.
+                let (s, mut f) = Spill::create()?;
+                f.write_all(&body)?;
+                body = Vec::new();
+                std::io::copy(&mut r.by_ref().take(size as u64), &mut f)?;
+                spill = Some((s, f));
+            } else {
+                let at = body.len();
+                body.resize(at + size, 0);
+                r.read_exact(&mut body[at..])?;
             }
-            let at = body.len();
-            body.resize(at + size, 0);
-            r.read_exact(&mut body[at..])?;
             line.clear();
             r.by_ref().take(MAX_LINE as u64).read_line(&mut line)?;
             if size == 0 {
@@ -205,6 +295,7 @@ pub fn read_request(stream: &TcpStream) -> Result<Option<Request>, Error> {
         query,
         body,
         headers,
+        spill: spill.map(|(s, _)| s),
     }))
 }
 
@@ -290,6 +381,7 @@ mod tests {
             query: "reference=alpine%3A3.21&force=1".into(),
             body: Vec::new(),
             headers: Vec::new(),
+            spill: None,
         };
         assert_eq!(r.param("reference").as_deref(), Some("alpine:3.21"));
         assert_eq!(r.param("force").as_deref(), Some("1"));
