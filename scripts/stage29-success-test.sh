@@ -98,6 +98,11 @@ D() { timeout -s KILL 60 "$DOCKER" "$@"; }
 
 
 S() { timeout -s KILL 120 "$DOCKER" "$@"; }
+# How many different tasks answer the published port, over some tries.
+answering() {
+    for _ in $(seq "${1:-12}"); do curl -sS -m 5 "http://127.0.0.1:$HOSTPORT/" 2>/dev/null; done \
+        | awk '/^from-web/ { print $2 }' | sort -u | wc -l | tr -d ' '
+}
 HOSTPORT=$((21000 + ($$ % 9000)))
 
 echo
@@ -113,7 +118,7 @@ echo
 echo "2. A service"
 S service create --detach --name web --replicas 2 --env GREETING=one --label tier=front \
     --publish "$HOSTPORT:80" "$IMG" \
-    sh -c 'echo "task up: $GREETING"; while true; do printf "HTTP/1.0 200 OK\r\n\r\nfrom-web\n" | nc -l -p 80; done' >/dev/null 2>&1
+    sh -c 'ME=$(cat /proc/sys/kernel/random/uuid); echo "task up: $GREETING"; while true; do printf "HTTP/1.0 200 OK\r\n\r\nfrom-web $ME\n" | nc -l -p 80; done' >/dev/null 2>&1
 check "docker service create starts as many tasks as were asked for" \
     "$(S service ls --format '{{.Name}} {{.Replicas}}' 2>&1)" "web 2/2"
 check "docker service ps names them by slot" \
@@ -121,7 +126,11 @@ check "docker service ps names them by slot" \
 check "each task is one of this engine's containers" "$("$B" ps 2>&1 | grep -c '^web\.[12]\.')" "2"
 check "docker service inspect shows what was asked for" \
     "$(S service inspect web --format '{{.Spec.Mode.Replicated.Replicas}} {{index .Spec.Labels "tier"}}' 2>&1)" "2 front"
-check "the published port answers" "$(curl -sS -m 5 "http://127.0.0.1:$HOSTPORT/" 2>&1)" "from-web"
+contains "the published port answers" "$(curl -sS -m 5 "http://127.0.0.1:$HOSTPORT/" 2>&1)" "from-web"
+check "and is spread over both tasks, not held by one" "$(answering)" "2"
+contains "a port one service has published is refused to another" \
+    "$(S service create --detach --name other --publish "$HOSTPORT:80" "$IMG" sleep 300 2>&1)" "already published by another service"
+S service rm other >/dev/null 2>&1
 sleep 0.5
 contains "docker service logs shows each task's output, under its name" "$(S service logs web 2>&1)" "web.2."
 contains "a second service of the same name is refused" \
@@ -132,10 +141,12 @@ echo "3. Scale, and update"
 BEFORE=$(S service ps web --format '{{.ID}}' 2>&1 | sort | tr '\n' ' ')
 S service scale --detach web=3 >/dev/null 2>&1
 check "docker service scale adds a task" "$(S service ls --format '{{.Replicas}}' 2>&1)" "3/3"
+check "which the published port reaches too" "$(answering 18)" "3"
 check "and leaves the ones that were running alone" \
     "$(S service ps web --format '{{.ID}}' 2>&1 | sort | tr '\n' ' ' | grep -c "$(echo "$BEFORE" | awk '{print $1}')")" "1"
 S service scale --detach web=1 >/dev/null 2>&1
 check "scaling down removes them" "$("$B" ps 2>&1 | grep -c '^web\.')" "1"
+check "and the port goes on answering, from the one that is left" "$(answering 6)" "1"
 OLD=$(S service ps web --format '{{.ID}}' 2>&1)
 contains "docker service update, waited for, says the service converged" \
     "$(S service update --env-add GREETING=two web 2>&1)" "converged"
@@ -144,9 +155,12 @@ check "the task was replaced by one of the new specification" \
 sleep 0.5
 contains "which has the new environment" "$(S service logs web 2>&1)" "task up: two"
 check "and there is still exactly one" "$("$B" ps 2>&1 | grep -c '^web\.')" "1"
+check "the port follows the service to its new task" "$(answering 4)" "1"
 S service rm web >/dev/null 2>&1
 check "docker service rm stops its tasks" "$("$B" ps -a 2>&1 | grep -c '^web\.')" "0"
 check "and the service is gone" "$(S service ls -q 2>&1 | wc -l | tr -d ' ')" "0"
+check "and so is its port" "$(curl -sS -m 3 "http://127.0.0.1:$HOSTPORT/" >/dev/null 2>&1; echo $?)" "7"
+check "with nothing left listening for it" "$(pgrep -f "mesh-proxy $HOSTPORT " | wc -l | tr -d ' ')" "0"
 
 echo
 echo "4. A stack"

@@ -15,10 +15,10 @@
 //! its own supervisor, which is what a restart policy of `any` means
 //! anyway.
 // ponytail: one node. `swarm join`, overlay networks across machines,
-// the routing mesh and raft are refused or absent,
-// and a published port is bound by a service's first replica only -
-// there is no load balancer in front of the others. A second node is
-// where each of those starts to mean something.
+// and raft are refused or absent, and a published port is a small
+// proxy of this engine's own, taking TCP connections round-robin to
+// the tasks. A second node is where each of those starts to mean
+// something more.
 
 use super::*;
 
@@ -57,7 +57,7 @@ impl Server {
     fn swarm_dir(&self) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let dir = self.note_path("x").with_file_name("swarm");
-        for sub in ["services", "secrets", "configs", "tasks"] {
+        for sub in ["services", "secrets", "configs", "tasks", "mesh"] {
             let _ = std::fs::create_dir_all(dir.join(sub));
         }
         // Secrets are kept here as they were given. What keeps them is
@@ -245,6 +245,121 @@ impl Server {
         }
     }
 
+    /// Stop the proxy holding a published port, if it is one of ours.
+    fn unpublish(&self, port: &str) {
+        let mesh = self.swarm_dir().join("mesh");
+        let pid = std::fs::read_to_string(mesh.join(format!("{port}.pid")))
+            .ok()
+            .and_then(|p| p.trim().parse::<i32>().ok());
+        // A pid from a file is only a number until the process it names
+        // is seen to be the one the file was written by.
+        if let Some(pid) = pid
+            && std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).contains("mesh-proxy"))
+            && let Some(p) = rustix::process::Pid::from_raw(pid)
+        {
+            let _ = rustix::process::kill_process(p, rustix::process::Signal::TERM);
+        }
+        for ext in ["pid", "tasks", "owner"] {
+            let _ = std::fs::remove_file(mesh.join(format!("{port}.{ext}")));
+        }
+    }
+
+    /// Stop every proxy a service holds, except the ports in `keep`.
+    fn unpublish_all(&self, service_id: &str, keep: &[String]) {
+        let mesh = self.swarm_dir().join("mesh");
+        for e in std::fs::read_dir(&mesh).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(port) = name.strip_suffix(".owner")
+                && std::fs::read_to_string(e.path()).is_ok_and(|o| o == service_id)
+                && !keep.iter().any(|k| k == port)
+            {
+                self.unpublish(port);
+            }
+        }
+    }
+
+    /// Publish a service's ports: for each, a proxy on the host port
+    /// that hands connections to the service's running tasks in turn.
+    /// The list of tasks is a file the proxy reads afresh, so this is
+    /// also how it learns of a scale or an update.
+    fn publish(&self, service: &Value) -> Result<(), String> {
+        let sid = service["ID"].as_str().unwrap_or("");
+        let mesh = self.swarm_dir().join("mesh");
+        let ips: Vec<String> = self
+            .task_containers(sid)
+            .iter()
+            .filter(|t| t.3)
+            .filter_map(|t| Config::load(&self.paths, &t.1).ok()?.ip)
+            .collect();
+        let mut held = Vec::new();
+        for p in service["Spec"]["EndpointSpec"]["Ports"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let (Some(target), Some(published)) =
+                (p["TargetPort"].as_u64(), p["PublishedPort"].as_u64())
+            else {
+                continue;
+            };
+            if p["Protocol"].as_str().is_some_and(|proto| proto != "tcp") {
+                return Err(format!(
+                    "port {published}: rustainer publishes a service's TCP ports only"
+                ));
+            }
+            let port = published.to_string();
+            let owner =
+                std::fs::read_to_string(mesh.join(format!("{port}.owner"))).unwrap_or_default();
+            if !owner.is_empty() && owner != sid {
+                return Err(format!(
+                    "port {port} is already published by another service"
+                ));
+            }
+            let tasks: String = ips.iter().map(|ip| format!("{ip}:{target}\n")).collect();
+            std::fs::write(mesh.join(format!("{port}.tasks")), tasks).map_err(|e| e.to_string())?;
+            held.push(port.clone());
+            let ready = mesh.join(format!("{port}.pid"));
+            if !owner.is_empty() && ready.exists() {
+                continue;
+            }
+            use std::os::unix::process::CommandExt;
+            let mut cmd = std::process::Command::new(&self.exe);
+            if let Some(root) = &self.root_arg {
+                cmd.arg("--root").arg(root);
+            }
+            let mut child = cmd
+                .arg("mesh-proxy")
+                .arg(&port)
+                .arg(mesh.join(format!("{port}.tasks")))
+                .arg(&ready)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                // A group of its own: it is to outlive this server.
+                .process_group(0)
+                .spawn()
+                .map_err(|e| e.to_string())?;
+            // It writes its pid when it has the port, or exits because
+            // it could not get it.
+            let got = (0..100).any(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                ready.exists() || child.try_wait().is_ok_and(|s| s.is_some())
+            });
+            if !got || !ready.exists() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = std::fs::remove_file(mesh.join(format!("{port}.tasks")));
+                return Err(format!("port {port} is already in use on this machine"));
+            }
+            std::fs::write(mesh.join(format!("{port}.owner")), sid).map_err(|e| e.to_string())?;
+            // Reaped by whoever waits for it; this server need not.
+            std::thread::spawn(move || drop(child.wait()));
+        }
+        self.unpublish_all(sid, &held);
+        Ok(())
+    }
+
     /// The stored secrets or configs (`kind` is which).
     fn objects(&self, kind: &str) -> Vec<Value> {
         let mut out: Vec<Value> = std::fs::read_dir(self.swarm_dir().join(kind))
@@ -400,24 +515,6 @@ impl Server {
                 .flatten()
                 .cloned(),
         );
-        // One replica can hold a host port; see the note at the top.
-        let mut ports = serde_json::Map::new();
-        if slot == 1 {
-            for p in spec["EndpointSpec"]["Ports"]
-                .as_array()
-                .into_iter()
-                .flatten()
-            {
-                if let (Some(target), Some(published)) =
-                    (p["TargetPort"].as_u64(), p["PublishedPort"].as_u64())
-                {
-                    ports.insert(
-                        format!("{target}/tcp"),
-                        json!([{ "HostPort": published.to_string() }]),
-                    );
-                }
-            }
-        }
         let restart = match template["RestartPolicy"]["Condition"].as_str() {
             Some("none") => "no",
             Some("on-failure") => "on-failure",
@@ -437,7 +534,6 @@ impl Server {
                 "NetworkMode": network,
                 "Binds": binds,
                 "Mounts": c["Mounts"],
-                "PortBindings": ports,
                 "RestartPolicy": { "Name": restart },
                 "Memory": template["Resources"]["Limits"]["MemoryBytes"],
                 "NanoCpus": template["Resources"]["Limits"]["NanoCPUs"],
@@ -495,16 +591,8 @@ impl Server {
         for t in existing.iter().filter(|t| t.0 > want || t.0 == 0) {
             self.remove_task(&t.1);
         }
-        if want > 1
-            && spec["EndpointSpec"]["Ports"]
-                .as_array()
-                .is_some_and(|p| !p.is_empty())
-        {
-            problems.push(
-                "rustainer publishes a service's ports on its first replica only: there is no \
-                 routing mesh to spread them"
-                    .to_owned(),
-            );
+        if let Err(why) = self.publish(service) {
+            problems.push(why);
         }
         problems
     }
@@ -554,9 +642,11 @@ impl Server {
                     );
                 }
                 for s in &services {
-                    for t in self.task_containers(s["ID"].as_str().unwrap_or("")) {
+                    let sid = s["ID"].as_str().unwrap_or("");
+                    for t in self.task_containers(sid) {
                         self.remove_task(&t.1);
                     }
+                    self.unpublish_all(sid, &[]);
                 }
                 let _ = std::fs::remove_dir_all(self.swarm_dir());
                 empty(stream, 200)
@@ -757,6 +847,7 @@ impl Server {
                 for t in self.task_containers(sid) {
                     self.remove_task(&t.1);
                 }
+                self.unpublish_all(sid, &[]);
                 let _ = std::fs::remove_file(
                     self.swarm_dir()
                         .join("services")

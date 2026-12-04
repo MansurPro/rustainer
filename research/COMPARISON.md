@@ -481,9 +481,11 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   address.
 - **A swarm of more than one machine.** `docker swarm`, `service` and
   `stack` work with this machine as the whole cluster (stage 29). There
-  is no `swarm join`, no overlay network between machines, no routing
-  mesh - a published port is held by a service's first replica - and
-  no raft. Secrets are stored as files only their owner can read, not
+  is no `swarm join`, no overlay network between machines, and no
+  raft. A published port is a userspace proxy that hands TCP
+  connections to the service's tasks in turn - round-robin, not IPVS:
+  no UDP, no health checks beyond whether a task accepts, and it
+  copies bytes rather than rewriting packets. Secrets are stored as files only their owner can read, not
   encrypted as Swarm's are, and a task gets its own read-only copy
   bound in rather than an in-memory filesystem. Nothing
   watches the services between commands: a task that dies is restarted
