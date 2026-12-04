@@ -669,9 +669,9 @@ service` and `docker stack` work for a swarm of one: this machine is
 the node and the manager, a service is a stored specification, and its
 tasks are this engine's containers, started, scaled and replaced when
 a command asks. Secrets and configs are kept and given to the tasks
-that name them, read-only. Joining a second machine, overlay networks
-between machines and the routing mesh are refused or absent, and a
-published port is held by a service's first replica.
+that name them, read-only. A published port is spread over a
+service's tasks, connection by connection. Joining a second machine
+and overlay networks between machines are refused or absent.
 `docker build` as the CLI does it today - `docker buildx build`, in
 BuildKit's protocol - works: gRPC over HTTP/2 on two connections, one
 of them reversed so that this server asks the client for the

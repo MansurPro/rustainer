@@ -177,7 +177,9 @@ impl Drop for Forwarder {
     }
 }
 
-fn splice_both_ways(client: TcpStream, upstream: TcpStream) {
+/// Carry one connection: each side's bytes to the other, until both
+/// have said all they have to say.
+pub fn splice_both_ways(client: TcpStream, upstream: TcpStream) {
     let Ok(client_w) = client.try_clone() else {
         return;
     };

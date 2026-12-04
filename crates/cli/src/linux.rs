@@ -228,6 +228,15 @@ enum Command {
         #[arg(long)]
         to: String,
     },
+    /// Internal: spread one published port of a service over its tasks.
+    #[command(hide = true, name = "mesh-proxy")]
+    Mesh {
+        port: u16,
+        /// A file of `ip:port` lines, read for every connection.
+        backends: PathBuf,
+        /// Written, with this process's id, once the port is held.
+        ready: PathBuf,
+    },
 
     /// Internal: write stdin to a file in a running container, or in a
     /// volume with `--volume`. What the page's editor and upload call.
@@ -1551,6 +1560,11 @@ fn real_main() -> Result<ExitCode> {
         Command::Stack(a) => cmd_stack(&paths, a),
         Command::Supervise { id } => cmd_supervise(&paths, &id),
         Command::Forward { fd, to } => cmd_forward(fd, &to),
+        Command::Mesh {
+            port,
+            backends,
+            ready,
+        } => cmd_mesh(port, &backends, &ready),
         Command::Put {
             volume,
             target,
@@ -4694,6 +4708,48 @@ fn cmd_forward(fd: i32, to: &str) -> Result<ExitCode> {
         std::thread::park();
         let _ = &mut f;
     }
+}
+
+/// One published port of a service, spread over its tasks: listen on
+/// the host, and hand each connection to the next task in turn.
+///
+/// The tasks are read from a file for every connection, so a service
+/// that is scaled or updated is followed by rewriting the file - this
+/// process is never told, and never restarted. A task that does not
+/// answer is passed over for the next; a connection is only dropped
+/// when none does.
+// ponytail: round-robin over TCP connections. No health checks beyond
+// "it accepted", no UDP, no session affinity; IPVS does those, and a
+// second node is when to want it.
+fn cmd_mesh(port: u16, backends: &Path, ready: &Path) -> Result<ExitCode> {
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    let listener =
+        TcpListener::bind(("0.0.0.0", port)).with_context(|| format!("publishing port {port}"))?;
+    // Said only once the port is held: whoever started this is waiting
+    // to know whether it was free.
+    std::fs::write(ready, std::process::id().to_string())?;
+    let mut next = 0usize;
+    for client in listener.incoming() {
+        let Ok(client) = client else {
+            continue;
+        };
+        let tasks: Vec<SocketAddr> = std::fs::read_to_string(backends)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        for tried in 0..tasks.len() {
+            let at = (next + tried) % tasks.len();
+            if let Ok(upstream) = TcpStream::connect_timeout(&tasks[at], Duration::from_secs(2)) {
+                next = (at + 1) % tasks.len();
+                std::thread::spawn(move || {
+                    rustainer_core::proxy::splice_both_ways(client, upstream);
+                });
+                break;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_events(paths: &Paths, args: EventsArgs) -> Result<ExitCode> {
