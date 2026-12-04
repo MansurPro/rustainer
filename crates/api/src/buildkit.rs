@@ -748,15 +748,13 @@ fn run_frontend(
         })?),
         _ => None,
     };
-    let host = match std::env::consts::ARCH {
-        "x86_64" => "linux/amd64",
-        "aarch64" => "linux/arm64",
-        _ => "",
-    };
-    if let Some(p) = option("platform").filter(|p| !p.is_empty() && !p.starts_with(host)) {
-        return Err(format!(
-            "rustainer's builder builds for this machine ({host}), not for {p}"
-        ));
+    // One platform a build: this machine's unless another is named.
+    let platform = option("platform").filter(|p| !p.is_empty());
+    if platform.is_some_and(|p| p.contains(',')) {
+        return Err(
+            "rustainer's builder builds for one platform at a time; build each and push them"
+                .into(),
+        );
     }
     let asked = build
         .wait(Duration::from_secs(30), |p| p.asked.clone())
@@ -944,6 +942,9 @@ fn run_frontend(
     if let Some(reference) = &cache_from {
         cmd.arg("--cache-from").arg(reference);
     }
+    if let Some(p) = platform {
+        cmd.arg("--platform").arg(p);
+    }
     if let Some(agent) = &agent {
         cmd.arg("--ssh")
             .arg("default")
@@ -994,6 +995,7 @@ fn run_frontend(
     }
     v.done(build, "");
     let digest = rustainer_image::Store::new(rustainer_image::Store::default_root())
+        .platform(platform)
         .local(&name)
         .map(|i| i.digest)
         .unwrap_or_default();

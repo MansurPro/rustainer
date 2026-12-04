@@ -487,7 +487,8 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   host's `git`) as the context; `--secret`, `--ssh`
   and `--cache-from` a registry are passed on to it. Not there: cache
   export (which buildx itself refuses with Docker's default driver),
-  multi-platform builds, other URL contexts, named contexts,
+  several platforms in one build (one at a time works: `--platform`),
+  other URL contexts, named contexts,
   attestations, build history, and any client that sends LLB instead
   of naming a frontend.
 - **A few corners.** `commit --change` and `import --change` take
@@ -1440,8 +1441,13 @@ chart axes were added after seeing the application have them.
 same kernel-registered emulator Docker uses (Rosetta or QEMU via
 binfmt_misc - the engine supplies none of its own). A platform the image
 has no build for is refused, including when the image is a single
-manifest with no index to choose from. As with Docker, the tag then
-points at whichever platform was pulled last.
+manifest with no index to choose from. `build`, `images`, `rmi` and
+`save` take it too. A name is one image a platform: this machine's
+tags are in `tags`, another's beside them in `tags-<arch>`, and an
+image is filed by the architecture its own config states - so pulling
+or building `alpine:3.21` for amd64 on an arm64 machine no longer
+replaces the arm64 one, which it did until tags were kept apart, and
+which Docker's classic image store still does.
 
 ### What the page does that is worth something
 

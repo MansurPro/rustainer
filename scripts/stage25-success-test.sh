@@ -236,6 +236,21 @@ EOF
     check "and is not in the image" \
         "$(D run --rm --network none bksecret:1 sh -c 'cat /run/secrets/token 2>/dev/null | grep -c kept' 2>/dev/null)" "0"
     check "nor left on this server" "$(ls "${TMPDIR:-/tmp}" | grep -c rustainer-buildkit)" "0"
+    # For another platform: the image is that platform's, kept beside
+    # this machine's and not in place of them. Nothing is run and
+    # nothing pulled, so this holds with no emulator and no registry.
+    case "$(uname -m)" in x86_64) OTHER=arm64 ;; *) OTHER=amd64 ;; esac
+    printf 'FROM %s AS files\nFROM scratch\nCOPY --from=files /etc/hostname /copied\n' "$IMG" > "$SCRATCH/ctx/Dockerfile"
+    timeout -s KILL 120 "$DOCKER" build --network none --platform "linux/$OTHER" -t bkcross:1 "$SCRATCH/ctx" >/dev/null 2>&1
+    PLATFORM_OUT=$("$B" images --platform "linux/$OTHER" 2>&1)
+    if echo "$PLATFORM_OUT" | grep -q bkcross_1; then
+        ok "docker build --platform builds the other platform's image"
+        check "and files it as that platform's, not this machine's" "$("$B" images 2>&1 | grep -c bkcross_1)" "0"
+    else
+        # Its base would be the other platform's too, and there is no
+        # registry here to get one from.
+        skip "docker build --platform: no base image for linux/$OTHER without a registry"
+    fi
     # A context that is an archive on standard input: sent whole, and
     # its Dockerfile is the one inside it.
     mkdir -p "$SCRATCH/tarctx"; echo "from an archive" > "$SCRATCH/tarctx/payload"

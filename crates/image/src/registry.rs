@@ -259,6 +259,10 @@ pub struct ImageConfig {
     /// from reproducible builds, so nothing may depend on it.
     #[serde(default)]
     pub created: Option<String>,
+    /// The CPU the image's programs are built for, as Go names it.
+    /// Absent from some images that are nothing but files.
+    #[serde(default)]
+    pub architecture: Option<String>,
     #[serde(default)]
     pub rootfs: RootFs,
     #[serde(default)]
