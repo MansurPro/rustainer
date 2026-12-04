@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "rustainer"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -359,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "rustainer-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "rustainer-core",
  "rustainer-image",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "rustainer-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "rustix",
@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "rustainer-image"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "libc",
