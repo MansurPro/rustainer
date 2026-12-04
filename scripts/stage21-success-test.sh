@@ -590,6 +590,25 @@ check "a step that asks for the SSH agent does not get it by asking" "$(rrun res
 SSH_AUTH_SOCK="$SCRATCH/agent.sock" timeout 600 "$B" build --no-cache --ssh default --network none -t rest:agent "$R" >/dev/null 2>&1
 check "with --ssh the step can reach the agent" "$(rrun rest:agent cat /agent)" "agent"
 
+# A second directory, by name, and a name that means an image.
+mkdir -p "$SCRATCH/assets"; echo "first logo" > "$SCRATCH/assets/logo.txt"
+cat > "$R/Dockerfile" <<'RSEND'
+FROM the-base
+COPY --from=assets logo.txt /logo.txt
+RUN --mount=type=bind,from=assets,target=/a cat /a/logo.txt > /via-mount
+RSEND
+timeout 600 "$B" build --network none --build-context "assets=$SCRATCH/assets" \
+    --build-context "the-base=docker-image://$IMG" -t rest:named "$R" >/dev/null 2>&1
+check "--build-context lends a step a second directory, to copy from" "$(rrun rest:named cat /logo.txt)" "first logo"
+check "and to mount" "$(rrun rest:named cat /via-mount)" "first logo"
+check "a name given as an image is that image" "$(rrun rest:named sh -c 'test -x /bin/busybox && echo based')" "based"
+echo "second logo" > "$SCRATCH/assets/logo.txt"
+timeout 600 "$B" build --network none --build-context "assets=$SCRATCH/assets" \
+    --build-context "the-base=docker-image://$IMG" -t rest:named "$R" >/dev/null 2>&1
+check "what is in it is read each time, not remembered" "$(rrun rest:named cat /logo.txt)" "second logo"
+refuses "a named context that is not a directory is refused" "is not a directory" \
+    timeout 60 "$B" build --network none --build-context "assets=$SCRATCH/nosuch" -t rest:bad "$R"
+
 # --gpus gives the machine's GPU nodes, or says there are none.
 if [ -d /dev/dri ] || ls /dev/nvidia* /dev/kfd >/dev/null 2>&1; then
     check "--gpus all makes the GPU nodes visible" \

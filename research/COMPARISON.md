@@ -501,7 +501,8 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   and `--cache-from` a registry are passed on to it. Not there: cache
   export (which buildx itself refuses with Docker's default driver),
   several platforms in one build (one at a time works: `--platform`),
-  other URL contexts, named contexts,
+  other URL contexts, named contexts that are not a directory or an
+  image,
   attestations, build history, and any client that sends LLB instead
   of naming a frontend.
 - **A few corners.** `commit --change` and `import --change` take
