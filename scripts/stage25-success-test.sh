@@ -446,7 +446,7 @@ check "docker import makes an image of a filesystem, and it runs" \
 echo
 echo "12. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
-    "$(D swarm init 2>&1)" "not implemented by rustainer"
+    "$(D plugin ls 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \
     "$(D logs nosuch 2>&1)" "No such container"
 contains "a name that is really a flag is refused, not passed on" \
