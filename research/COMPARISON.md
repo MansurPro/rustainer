@@ -482,8 +482,10 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
 - **A swarm of more than one machine.** `docker swarm`, `service` and
   `stack` work with this machine as the whole cluster (stage 29). There
   is no `swarm join`, no overlay network between machines, no routing
-  mesh - a published port is held by a service's first replica - no
-  raft, and no secrets or configs through the swarm API. Nothing
+  mesh - a published port is held by a service's first replica - and
+  no raft. Secrets are stored as files only their owner can read, not
+  encrypted as Swarm's are, and a task gets its own read-only copy
+  bound in rather than an in-memory filesystem. Nothing
   watches the services between commands: a task that dies is restarted
   by its own supervisor, and one that is removed by hand stays removed
   until the service is next updated or scaled.

@@ -180,7 +180,61 @@ check "docker stack rm removes its tasks" "$("$B" ps -a 2>&1 | grep -c '^demo_')
 check "and its network" "$(S network ls --format '{{.Name}}' 2>&1 | grep -c demo_default)" "0"
 
 echo
-echo "5. Leaving"
+echo "5. Secrets and configs"
+echo "s3cret" > "$SCRATCH/sec"; echo "configured" > "$SCRATCH/cfg"
+SECRET_ID=$(S secret create --label kind=test dbpass "$SCRATCH/sec" 2>&1)
+check "docker secret create answers with an id" "${#SECRET_ID}" "25"
+S config create appcfg "$SCRATCH/cfg" >/dev/null 2>&1
+contains "docker secret ls lists it" "$(S secret ls --format '{{.Name}}' 2>&1)" "dbpass"
+check "docker secret inspect never shows what it holds" \
+    "$(S secret inspect dbpass 2>&1 | grep -c -e s3cret -e "$(base64 < "$SCRATCH/sec" | cut -c1-8)")" "0"
+contains "docker config inspect does: a config is not a secret" \
+    "$(S config inspect appcfg --format '{{json .Spec.Data}}' 2>&1)" "$(base64 < "$SCRATCH/cfg" | cut -c1-12)"
+check "it is kept in a file only its owner can read" \
+    "$(stat -c %a "$RUSTAINER_ROOT/docker-api/swarm/secrets/$SECRET_ID.json" 2>&1)" "600"
+contains "a second secret of the same name is refused" "$(S secret create dbpass "$SCRATCH/sec" 2>&1)" "already exists"
+S service create --detach --name app --secret dbpass --secret source=dbpass,target=renamed,mode=0400 \
+    --config source=appcfg,target=/etc/app.conf "$IMG" sleep 300 >/dev/null 2>&1
+TASK=$("$B" ps 2>&1 | awk '/^app\.1\./ { print $1 }')
+E() { timeout 30 "$B" exec "$TASK" "$@" 2>&1; }
+check "a task reads its secret where secrets are read from" "$(E cat /run/secrets/dbpass)" "s3cret"
+check "under another name, with the mode asked for" "$(E sh -c 'cat /run/secrets/renamed; stat -c %a /run/secrets/renamed' | tr '\n' ' ')" "s3cret 400 "
+check "and its config at the path asked for" "$(E cat /etc/app.conf)" "configured"
+check "neither can be written from inside" \
+    "$(E sh -c '(echo x > /run/secrets/dbpass) 2>/dev/null && echo written || echo refused' | tail -1)" "refused"
+check "and the secret is what it was" "$(E cat /run/secrets/dbpass)" "s3cret"
+contains "a secret a service uses cannot be removed" "$(S secret rm dbpass 2>&1)" "in use by the following service: app"
+S service rm app >/dev/null 2>&1
+check "the task's copies go with the task" "$(ls "$RUSTAINER_ROOT/docker-api/swarm/tasks" 2>/dev/null | wc -l | tr -d ' ')" "0"
+cat > "$SCRATCH/stack/compose.yaml" <<EOF
+services:
+  app:
+    image: $IMG
+    command: sleep 300
+    secrets:
+      - token
+    configs:
+      - source: settings
+        target: /settings.txt
+secrets:
+  token:
+    file: $SCRATCH/sec
+configs:
+  settings:
+    file: $SCRATCH/cfg
+EOF
+contains "a stack creates the secrets its file names" \
+    "$(S stack deploy --detach=true -c "$SCRATCH/stack/compose.yaml" demo 2>&1)" "Creating secret demo_token"
+TASK=$("$B" ps 2>&1 | awk '/^demo_app\.1\./ { print $1 }')
+check "and its service's task has them" "$(E sh -c 'cat /run/secrets/token /settings.txt' | tr '\n' ' ')" "s3cret configured "
+S stack rm demo >/dev/null 2>&1
+check "docker stack rm removes them with the stack" "$(S secret ls --format '{{.Name}}' 2>&1 | grep -c demo_token)" "0"
+S secret rm dbpass >/dev/null 2>&1; S config rm appcfg >/dev/null 2>&1
+check "docker secret rm and config rm remove the rest" \
+    "$( (S secret ls -q; S config ls -q) 2>&1 | wc -l | tr -d ' ')" "0"
+
+echo
+echo "6. Leaving"
 S service create --detach --name last --replicas 1 "$IMG" sleep 300 >/dev/null 2>&1
 contains "leaving a swarm that has services wants to be told twice" "$(S swarm leave 2>&1)" "--force"
 S swarm leave --force >/dev/null 2>&1

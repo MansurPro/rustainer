@@ -442,6 +442,31 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// Base64 read back. `None` for anything that is not it.
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_end_matches('=');
+    let mut out = Vec::with_capacity(text.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for c in text.bytes() {
+        let v = match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        acc = acc << 6 | u32::from(v);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    // Whole bytes only: one character left over is not an encoding.
+    (text.len() % 4 != 1).then_some(out)
+}
+
 /// Where the last `n` lines of `bytes` begin.
 fn tail_start(bytes: &[u8], n: usize) -> usize {
     if n == 0 {
@@ -2609,6 +2634,24 @@ mod tests {
         assert!(id.starts_with("776562000000"));
         assert_ne!(id[..12], docker_id("web2", None)[..12]);
         assert_eq!(docker_id("web", Some(&json!({ "Id": "abc" }))), "abc");
+    }
+
+    #[test]
+    fn base64_reads_back() {
+        for plain in [
+            &b""[..],
+            b"f",
+            b"fo",
+            b"foo",
+            b"foobar",
+            &[0xfb, 0xff, 0x00],
+        ] {
+            assert_eq!(unbase64(&base64(plain)).as_deref(), Some(plain));
+        }
+        assert_eq!(unbase64("Zm9v").as_deref(), Some(&b"foo"[..]));
+        assert_eq!(unbase64("Zg").as_deref(), Some(&b"f"[..]));
+        assert!(unbase64("Z").is_none());
+        assert!(unbase64("Zm9v!").is_none());
     }
 
     #[test]
