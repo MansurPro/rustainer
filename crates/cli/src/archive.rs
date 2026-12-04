@@ -21,6 +21,9 @@ pub struct SaveArgs {
     /// Write to this file instead of standard output.
     #[arg(short, long)]
     output: Option<PathBuf>,
+    /// Save another platform's builds of them, e.g. `linux/amd64`.
+    #[arg(long)]
+    platform: Option<String>,
     /// The images to save.
     #[arg(required = true)]
     images: Vec<String>,
@@ -89,7 +92,7 @@ fn apply_changes(config: &mut serde_json::Value, changes: &[String]) -> Result<(
 }
 
 pub fn cmd_save(a: SaveArgs) -> Result<ExitCode> {
-    let store = Store::new(Store::default_root());
+    let store = Store::new(Store::default_root()).platform(a.platform.as_deref());
     match &a.output {
         Some(path) => {
             let f = std::fs::File::create(path)

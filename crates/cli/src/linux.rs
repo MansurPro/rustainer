@@ -85,7 +85,11 @@ enum Command {
     /// Upload a local image to a registry.
     Push(PushArgs),
     /// List images in the local store.
-    Images,
+    Images {
+        /// List another platform's images, e.g. `linux/amd64`.
+        #[arg(long)]
+        platform: Option<String>,
+    },
     /// Look up an image's installed packages in the OSV vulnerability
     /// database.
     ///
@@ -525,6 +529,9 @@ struct PullArgs {
 #[derive(Args)]
 struct RmiArgs {
     image: String,
+    /// Remove another platform's build of it, e.g. `linux/amd64`.
+    #[arg(long)]
+    platform: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1197,6 +1204,14 @@ struct BuildArgs {
     #[arg(long, value_parser = ["default"])]
     ssh: Option<String>,
 
+    /// Build for another platform, e.g. `linux/amd64`: its base images
+    /// are that platform's, and so is the result, kept beside this
+    /// machine's own under the same name. A `RUN` step runs that
+    /// platform's programs, which needs an emulator registered with
+    /// the kernel (binfmt_misc), as it does for Docker.
+    #[arg(long, value_name = "OS/ARCH")]
+    platform: Option<String>,
+
     /// Read the Dockerfile, say what is wrong with it, and build
     /// nothing.
     #[arg(long)]
@@ -1404,7 +1419,7 @@ fn real_main() -> Result<ExitCode> {
         Command::Build(a) => cmd_build(&paths, a),
         Command::Pull(a) => cmd_pull(a),
         Command::Push(a) => cmd_push(&paths, a),
-        Command::Images => cmd_images(),
+        Command::Images { platform } => cmd_images(platform.as_deref()),
         Command::Rmi(a) => cmd_rmi(a),
         Command::Scan { image, json } => cmd_scan(&image, json),
         Command::Kube(c) => cmd_kube(&paths, c),
@@ -1661,9 +1676,9 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             // `--pull=missing`, which is Docker's default; `--pull` still
             // means "go and check".
             let image = match store.local(&reference) {
-                // A named platform always asks: the tag on disk may be
-                // this machine's build, and the config does not say.
-                Some(i) if !args.pull && args.platform.is_none() => i,
+                // Each platform's images are kept under their own
+                // tags, so what is found is what was asked for.
+                Some(i) if !args.pull => i,
                 _ => store
                     .pull(&reference, args.pull)
                     .with_context(|| format!("pulling {reference}"))?,
@@ -3965,6 +3980,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
         let _ = cmd_build(
             paths,
             BuildArgs {
+                platform: None,
                 tag: tag.clone(),
                 file: svc.dockerfile.as_ref().map(|d| context.join(d)),
                 build_args: svc.build_args.clone(),
@@ -4945,8 +4961,8 @@ fn cmd_push(paths: &Paths, args: PushArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn cmd_images() -> Result<ExitCode> {
-    let store = Store::new(Store::default_root());
+fn cmd_images(platform: Option<&str>) -> Result<ExitCode> {
+    let store = Store::new(Store::default_root()).platform(platform);
     println!("{:<48} DIGEST", "REFERENCE");
     for (key, digest) in store.list()? {
         println!("{key:<48} {digest}");
@@ -5108,7 +5124,7 @@ fn cmd_scan(image: &str, as_json: bool) -> Result<ExitCode> {
 }
 
 fn cmd_rmi(args: RmiArgs) -> Result<ExitCode> {
-    let store = Store::new(Store::default_root());
+    let store = Store::new(Store::default_root()).platform(args.platform.as_deref());
     store
         .remove(&args.image)
         .with_context(|| format!("removing {}", args.image))?;
@@ -5458,7 +5474,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
     // after it too, where Docker wants it declared again.
     let mut arg_vars = vars.clone();
 
-    let store = Store::new(Store::default_root());
+    let store = Store::new(Store::default_root()).platform(args.platform.as_deref());
     let mut built = build::Built::default();
     /// A stage that has finished, kept for a later `FROM <name>` or
     /// `COPY --from=<name>`.
@@ -6411,11 +6427,12 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
     diff_ids.extend(built.diff_ids.iter().cloned());
 
     let config = serde_json::json!({
-        "architecture": match std::env::consts::ARCH {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            other => other,
-        },
+        // What it was built for: the platform asked for, or this one.
+        "architecture": rustainer_image::registry::normalise_arch(
+            args.platform
+                .as_deref()
+                .map_or(std::env::consts::ARCH, |p| p.split('/').nth(1).unwrap_or(p)),
+        ),
         "os": "linux",
         "config": {
             "Env": built.env,

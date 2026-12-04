@@ -265,8 +265,52 @@ impl Store {
             .map(|m| m.split_whitespace().collect::<Vec<_>>() != ["0", "0", "4294967295"])
             .unwrap_or(false)
     }
+    /// This machine's architecture, as an image config spells it.
+    fn host_arch() -> String {
+        registry::normalise_arch(std::env::consts::ARCH)
+    }
+
+    /// The architecture this store is being asked about: the one named
+    /// with `platform`, or this machine's.
+    fn wanted(&self) -> String {
+        self.arch
+            .as_deref()
+            .map_or_else(Self::host_arch, registry::normalise_arch)
+    }
+
+    /// The `tags` or `names` directory of one architecture.
+    ///
+    /// A tag names one image a platform. `alpine:3.21` for this machine
+    /// and `alpine:3.21` for another are two images, and before they
+    /// were kept apart the second pull replaced the first: asking for
+    /// an amd64 build on an arm64 machine left `alpine:3.21` pointing
+    /// at something this machine cannot run. This machine's are where
+    /// they always were, so a store from before needs nothing done to
+    /// it; every other architecture's are beside them, as `tags-amd64`.
+    fn index(&self, what: &str, arch: &str) -> PathBuf {
+        if arch == Self::host_arch() {
+            return self.root.join(what);
+        }
+        let safe: String = arch
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        self.root.join(format!("{what}-{safe}"))
+    }
+
     fn tag_path(&self, key: &str) -> PathBuf {
-        self.root.join("tags").join(key)
+        self.index("tags", &self.wanted()).join(key)
+    }
+
+    /// The architecture an image is to be filed under: what its config
+    /// says it is, whatever was asked for - so that an archive of
+    /// another machine's image, loaded here, is not mistaken for ours.
+    fn arch_of(&self, config_bytes: &[u8]) -> String {
+        serde_json::from_slice::<ImageConfig>(config_bytes)
+            .ok()
+            .and_then(|c| c.architecture)
+            .filter(|a| !a.is_empty())
+            .map_or_else(|| self.wanted(), |a| registry::normalise_arch(&a))
     }
 
     /// Point a reference at a manifest, and remember how it was spelled.
@@ -276,10 +320,12 @@ impl Store {
     /// a reference: `a_b` may have been `a/b` or `a_b`. So the spelling
     /// is kept beside it. Best effort: an image whose name could not be
     /// recorded is still a perfectly good image, listed by its key.
-    fn record_tag(&self, r: &Reference, digest: &str) -> Result<(), Error> {
-        let tag = self.tag_path(&r.store_key());
+    fn record_tag(&self, r: &Reference, digest: &str, arch: &str) -> Result<(), Error> {
+        let tags = self.index("tags", arch);
+        std::fs::create_dir_all(&tags).map_err(io("creating", &tags))?;
+        let tag = tags.join(r.store_key());
         std::fs::write(&tag, digest).map_err(io("recording the tag", &tag))?;
-        let names = self.root.join("names");
+        let names = self.index("names", arch);
         let _ = std::fs::create_dir_all(&names);
         let _ = std::fs::write(names.join(r.store_key()), r.to_string());
         Ok(())
@@ -288,7 +334,7 @@ impl Store {
     /// The reference a listed key was stored under, where that is known.
     /// Unknown for anything stored before names were kept.
     pub fn name_of(&self, key: &str) -> Option<String> {
-        let s = std::fs::read_to_string(self.root.join("names").join(key)).ok()?;
+        let s = std::fs::read_to_string(self.index("names", &self.wanted()).join(key)).ok()?;
         Some(s.trim().to_owned()).filter(|s| !s.is_empty())
     }
 
@@ -302,7 +348,7 @@ impl Store {
 
     /// Images in the store, newest directory first is not tracked; sorted.
     pub fn list(&self) -> Result<Vec<(String, String)>, Error> {
-        let dir = self.root.join("tags");
+        let dir = self.index("tags", &self.wanted());
         let mut out = Vec::new();
         let Ok(rd) = std::fs::read_dir(&dir) else {
             return Ok(out);
@@ -375,7 +421,7 @@ impl Store {
         let digest = std::fs::read_to_string(&tag).ok();
         std::fs::remove_file(&tag).map_err(io("removing the tag", &tag))?;
         if let Some(key) = tag.file_name() {
-            let _ = std::fs::remove_file(self.root.join("names").join(key));
+            let _ = std::fs::remove_file(self.index("names", &self.wanted()).join(key));
         }
         // Two references to one manifest - the same image pulled from a
         // mirror and from its origin, or simply tagged twice - share one
@@ -421,6 +467,16 @@ impl Store {
         let config_bytes =
             std::fs::read(self.image_dir(manifest_digest).join("config.json")).ok()?;
         let config: ImageConfig = serde_json::from_slice(&config_bytes).ok()?;
+        // Filed here before tags were kept an architecture apart: a
+        // build for another machine under this one's name. Not a hit,
+        // so the next pull puts the right one in its place.
+        if config
+            .architecture
+            .as_deref()
+            .is_some_and(|a| !a.is_empty() && registry::normalise_arch(a) != self.wanted())
+        {
+            return None;
+        }
 
         // Every layer, in order, and all of them. A missing one means the
         // extracted tree is incomplete, and half an image is not a cache
@@ -584,7 +640,7 @@ impl Store {
             .map_err(io("writing the manifest", &manifest_path))?;
 
         let r = Reference::parse(reference).map_err(Error::Reference)?;
-        self.record_tag(&r, &digest)?;
+        self.record_tag(&r, &digest, &self.arch_of(config_bytes))?;
         Ok(digest)
     }
 
@@ -837,7 +893,7 @@ impl Store {
             let _ = std::fs::write(&manifest_path, bytes);
         }
 
-        self.record_tag(r, &manifest_digest)?;
+        self.record_tag(r, &manifest_digest, &self.arch_of(&config_bytes))?;
 
         self.materialise(&manifest_digest, &config, layer_dirs, report)
     }
@@ -1180,6 +1236,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn one_name_is_an_image_a_platform() {
+        let root =
+            std::env::temp_dir().join(format!("rustainer-platform-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let host = Store::host_arch();
+        let other = if host == "amd64" { "arm64" } else { "amd64" };
+        let s = Store::new(&root);
+        s.prepare().unwrap();
+        let r = Reference::parse("alpine:3.21").unwrap();
+        // A layer for them to be made of: an image with none is no image.
+        std::fs::create_dir_all(s.layer_dir("sha256:11", Store::userxattr())).unwrap();
+        for (digest, arch) in [("sha256:aa", host.as_str()), ("sha256:bb", other)] {
+            std::fs::create_dir_all(s.image_dir(digest)).unwrap();
+            let config =
+                format!(r#"{{"architecture":"{arch}","rootfs":{{"diff_ids":["sha256:11"]}}}}"#);
+            std::fs::write(s.image_dir(digest).join("config.json"), &config).unwrap();
+            // Filed by what the image is, whatever store was asked.
+            s.record_tag(&r, digest, &s.arch_of(config.as_bytes()))
+                .unwrap();
+        }
+        let theirs = Store::new(&root).platform(Some(&format!("linux/{other}")));
+        assert_eq!(s.local("alpine:3.21").unwrap().digest, "sha256:aa");
+        assert_eq!(theirs.local("alpine:3.21").unwrap().digest, "sha256:bb");
+        assert_eq!(s.list().unwrap(), [(r.store_key(), "sha256:aa".to_owned())]);
+        assert_eq!(
+            theirs.list().unwrap(),
+            [(r.store_key(), "sha256:bb".to_owned())]
+        );
+        // This machine's tags are where they always were.
+        assert!(root.join("tags").join(r.store_key()).exists());
+        // Removing one leaves the other, name and all.
+        theirs.remove("alpine:3.21").unwrap();
+        assert!(theirs.local("alpine:3.21").is_none());
+        assert_eq!(
+            s.name_of(&r.store_key()).as_deref(),
+            Some("docker.io/library/alpine:3.21")
+        );
+        // A store from before: another machine's image under this
+        // machine's tag is not a hit.
+        std::fs::write(root.join("tags").join(r.store_key()), "sha256:bb").unwrap();
+        assert!(s.local("alpine:3.21").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_store_lays_itself_out_predictably() {
         let root = std::env::temp_dir().join("rustainer-store-test");
         let _ = std::fs::remove_dir_all(&root);
@@ -1201,8 +1302,10 @@ mod tests {
         std::fs::write(s.image_dir("sha256:aa").join("config.json"), "{}").unwrap();
         let origin = Reference::parse("alpine:3.21").unwrap();
         let mirror = Reference::parse("mirror.gcr.io/library/alpine:3.21").unwrap();
-        s.record_tag(&origin, "sha256:aa").unwrap();
-        s.record_tag(&mirror, "sha256:aa").unwrap();
+        s.record_tag(&origin, "sha256:aa", &Store::host_arch())
+            .unwrap();
+        s.record_tag(&mirror, "sha256:aa", &Store::host_arch())
+            .unwrap();
         assert_eq!(
             s.name_of(&mirror.store_key()).as_deref(),
             Some("mirror.gcr.io/library/alpine:3.21"),

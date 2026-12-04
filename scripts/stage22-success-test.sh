@@ -242,6 +242,45 @@ refuses "and so is one a single-manifest image is not" "no build for linux/$OTHE
     "$B" pull --platform "linux/$OTHER" "$REG/mirror/alpine:3.21"
 check "which still pulls as what it is" \
     "$("$B" pull --platform "linux/$(uname -m)" "$REG/mirror/alpine:3.21" >/dev/null 2>&1; echo $?)" "0"
+
+echo
+echo "6b2. One name, an image a platform"
+# This machine's alpine:3.21, brought into the store that so far holds
+# only the other platform's: by archive, so no registry is asked twice.
+RUSTAINER_IMAGE_ROOT="$SCRATCH/images" "$B" save alpine:3.21 2>/dev/null | "$B" load >/dev/null 2>&1
+contains "this machine's image is listed" "$("$B" images 2>&1)" "alpine_3.21"
+contains "and the other platform's, under the same name, beside it" \
+    "$("$B" images --platform "linux/$OTHER" 2>&1)" "alpine_3.21"
+check "the two are different images" \
+    "$([ "$("$B" images | grep alpine_3.21 | awk '{print $2}')" != "$("$B" images --platform "linux/$OTHER" | grep alpine_3.21 | awk '{print $2}')" ] && echo different)" "different"
+check "asked for plainly, the name is still this machine's" \
+    "$(timeout 60 "$B" run --rm --network none alpine:3.21 uname -m 2>/dev/null | tail -1)" "$(uname -m)"
+mkdir -p "$SCRATCH/cross"; echo "copied" > "$SCRATCH/cross/f"
+printf 'FROM alpine:3.21\nCOPY f /f\n' > "$SCRATCH/cross/Dockerfile"
+timeout 300 "$B" build --network none --platform "linux/$OTHER" -t cross:1 "$SCRATCH/cross" >/dev/null 2>&1
+contains "build --platform builds the other platform's image" "$("$B" images --platform "linux/$OTHER" 2>&1)" "cross_1"
+check "and leaves this machine's names alone" "$("$B" images 2>&1 | grep -c cross_1)" "0"
+CROSSBB=$("$B" save --platform "linux/$OTHER" cross:1 2>/dev/null | tar -xO manifest.json 2>/dev/null | grep -c blobs/sha256)
+check "save --platform writes that platform's image" "$CROSSBB" "1"
+"$B" save --platform "linux/$OTHER" -o "$SCRATCH/cross.tar" cross:1 >/dev/null 2>&1
+"$B" rmi --platform "linux/$OTHER" cross:1 >/dev/null 2>&1
+check "rmi --platform removes it" "$("$B" images --platform "linux/$OTHER" 2>&1 | grep -c cross_1)" "0"
+"$B" load -i "$SCRATCH/cross.tar" >/dev/null 2>&1
+contains "an archive of another platform's image loads as that platform's" \
+    "$("$B" images --platform "linux/$OTHER" 2>&1)" "cross_1"
+check "and not as this machine's" "$("$B" images 2>&1 | grep -c cross_1)" "0"
+# Running another platform's programs needs an emulator the kernel
+# knows about, which is the machine's business and not this engine's.
+case "$OTHER" in amd64) OTHER_M=x86_64 ;; *) OTHER_M=aarch64 ;; esac
+if [ "$(timeout 60 "$B" run --rm --network none --platform "linux/$OTHER" alpine:3.21 uname -m 2>/dev/null | tail -1)" = "$OTHER_M" ]; then
+    ok "with an emulator registered, the other platform's image runs"
+    printf 'FROM alpine:3.21\nRUN uname -m > /built-on\nCMD ["cat", "/built-on"]\n' > "$SCRATCH/cross/Dockerfile"
+    timeout 300 "$B" build --network none --platform "linux/$OTHER" -t cross:2 "$SCRATCH/cross" >/dev/null 2>&1
+    check "and a build for it runs its steps as that platform" \
+        "$(timeout 60 "$B" run --rm --network none --platform "linux/$OTHER" cross:2 2>/dev/null | tail -1)" "$OTHER_M"
+else
+    skip "running linux/$OTHER: no emulator registered on this machine"
+fi
 export RUSTAINER_IMAGE_ROOT="$SCRATCH/images"
 
 echo

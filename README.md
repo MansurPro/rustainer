@@ -671,9 +671,9 @@ builder doing the build and its output sent as the progress. The
 HTTP/2 is written out here (`crates/api/src/h2.rs`), since the usual
 crate for it brings an async runtime. What that covers is a
 Dockerfile, a context that is a directory, a tar archive or a Git
-repository, `--secret`, `--ssh`, and `--cache-from` a registry; other
-URL contexts, multi-platform builds and build graphs sent as LLB are
-refused. `docker commit`, `save` and `load` are this engine's own: an
+repository, `--secret`, `--ssh`, `--platform` (one at a time), and
+`--cache-from` a registry; other URL contexts, several platforms in one
+build and build graphs sent as LLB are refused. `docker commit`, `save` and `load` are this engine's own: an
 archive is an OCI image layout, which Docker 25 and later read and
 write too. `docker stats` reads the container's cgroup counters, a sample
 a second. `docker pause` freezes the container's cgroup, and `docker cp`
@@ -1169,6 +1169,11 @@ Another architecture's build, where the kernel has an emulator
 registered (Docker Desktop's VM does):
 
     rustainer run --platform linux/amd64 alpine uname -m     # x86_64
+    rustainer build --platform linux/amd64 -t app:1 .        # built for it
+    rustainer images --platform linux/amd64                  # and kept apart
+
+A name is one image a platform, so the amd64 `alpine` sits beside this
+machine's and does not replace it.
 rustainer run --device /dev/fuse alpine ls -l /dev/fuse
 rustainer run --pid host alpine ps            # the host's processes
 rustainer run --tmpfs /scratch:size=64m alpine df -h /scratch
