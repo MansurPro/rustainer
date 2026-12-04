@@ -680,7 +680,8 @@ builder doing the build and its output sent as the progress. The
 HTTP/2 is written out here (`crates/api/src/h2.rs`), since the usual
 crate for it brings an async runtime. What that covers is a
 Dockerfile, a context that is a directory, a tar archive or a Git
-repository, `--secret`, `--ssh`, `--platform` (one at a time), and
+repository, `--build-context`, `--secret`, `--ssh`, `--platform` (one
+at a time), and
 `--cache-from` a registry; other URL contexts, several platforms in one
 build and build graphs sent as LLB are refused. `docker commit`, `save` and `load` are this engine's own: an
 archive is an OCI image layout, which Docker 25 and later read and

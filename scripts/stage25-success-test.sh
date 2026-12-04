@@ -251,6 +251,13 @@ EOF
         # registry here to get one from.
         skip "docker build --platform: no base image for linux/$OTHER without a registry"
     fi
+    # A second directory by name, and a name that means an image.
+    mkdir -p "$SCRATCH/assets"; echo "a logo" > "$SCRATCH/assets/logo.txt"
+    printf 'FROM the-base\nCOPY --from=assets logo.txt /logo.txt\nCMD ["cat", "/logo.txt"]\n' > "$SCRATCH/ctx/Dockerfile"
+    timeout -s KILL 120 "$DOCKER" build --network none --build-context "assets=$SCRATCH/assets" \
+        --build-context "the-base=docker-image://$IMG" -t bknamed:1 "$SCRATCH/ctx" >/dev/null 2>&1
+    check "docker build --build-context gives the build a second directory and a named image" \
+        "$(D run --rm --network none bknamed:1 2>&1)" "a logo"
     # A context that is an archive on standard input: sent whole, and
     # its Dockerfile is the one inside it.
     mkdir -p "$SCRATCH/tarctx"; echo "from an archive" > "$SCRATCH/tarctx/payload"

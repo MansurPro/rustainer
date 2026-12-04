@@ -24,7 +24,7 @@
 //! async runtime the usual one assumes.
 // ponytail: one frontend (dockerfile.v0), a context that is a local
 // directory, a tar archive or a Git repository, one exporter (the
-// image store). Other URL contexts, named contexts, cache export and multi-platform builds are refused
+// image store). Other URL contexts, cache export and multi-platform builds are refused
 // by name or ignored; each is an
 // option to read and a flag to pass when the builder underneath has it.
 
@@ -907,6 +907,34 @@ fn run_frontend(
         got.map_err(|e| format!("reading the build context: {e}"))?;
     }
 
+    // Named contexts: `--build-context name=...`. A directory of the
+    // client's is fetched as the main one is, under its own name; an
+    // image is passed on as the image it is.
+    let mut named: Vec<(String, String)> = Vec::new();
+    for (key, value) in options {
+        let Some(name) = key.strip_prefix("context:") else {
+            continue;
+        };
+        if name.is_empty() || name.contains(['=', '/']) || name.starts_with('.') {
+            return Err(format!("{name:?} is not a name for a build context"));
+        }
+        if let Some(dir) = value.strip_prefix("local:") {
+            let dest = scratch.join(format!("named-{}", named.len()));
+            std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+            let v = Vertex::start(build, &format!("[internal] load build context {name}"));
+            let got = fetch(&session, dir, None, &dest);
+            done(v, &got);
+            got.map_err(|e| format!("reading the build context {name}: {e}"))?;
+            named.push((name.to_owned(), dest.to_string_lossy().into_owned()));
+        } else if value.starts_with("docker-image://") {
+            named.push((name.to_owned(), value.clone()));
+        } else {
+            return Err(format!(
+                "rustainer's builder takes a directory or an image as the build context {name}, not {value}"
+            ));
+        }
+    }
+
     // No name asked for: the image still has to be findable afterwards.
     let name = match asked.name.split(',').next().filter(|n| !n.is_empty()) {
         Some(n) => n.to_owned(),
@@ -944,6 +972,9 @@ fn run_frontend(
     }
     if let Some(p) = platform {
         cmd.arg("--platform").arg(p);
+    }
+    for (name, value) in &named {
+        cmd.arg("--build-context").arg(format!("{name}={value}"));
     }
     if let Some(agent) = &agent {
         cmd.arg("--ssh")

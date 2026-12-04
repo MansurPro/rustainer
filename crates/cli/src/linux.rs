@@ -1221,6 +1221,13 @@ struct BuildArgs {
     #[arg(long, value_name = "OS/ARCH")]
     platform: Option<String>,
 
+    /// Another place a step may copy or mount from, by name:
+    /// `--build-context assets=../assets` for `COPY --from=assets`, or
+    /// `--build-context base=docker-image://alpine:3.21` to say which
+    /// image a name in the Dockerfile means. Repeatable.
+    #[arg(long = "build-context", value_name = "NAME=DIR")]
+    build_contexts: Vec<String>,
+
     /// Read the Dockerfile, say what is wrong with it, and build
     /// nothing.
     #[arg(long)]
@@ -3995,6 +4002,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
             paths,
             BuildArgs {
                 platform: None,
+                build_contexts: Vec::new(),
                 tag: tag.clone(),
                 file: svc.dockerfile.as_ref().map(|d| context.join(d)),
                 build_args: svc.build_args.clone(),
@@ -5482,6 +5490,43 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
     let text =
         std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
     let mut instructions = crate::dockerfile::parse(&text)?;
+    // Named contexts. One that is an image is only another spelling of
+    // that image, so the name is replaced wherever the Dockerfile uses
+    // it; one that is a directory is kept, to be copied from.
+    let mut named_dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for spec in &args.build_contexts {
+        let (name, value) = spec
+            .split_once('=')
+            .filter(|(n, v)| !n.is_empty() && !v.is_empty())
+            .with_context(|| format!("--build-context {spec:?} is not NAME=DIR"))?;
+        match value.strip_prefix("docker-image://") {
+            Some(image) => {
+                for ins in &mut instructions {
+                    match ins {
+                        Instruction::From { image: i, .. } if i == name => *i = image.to_owned(),
+                        Instruction::Copy { from: Some(f), .. } if f == name => {
+                            *f = image.to_owned();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            None => {
+                let dir = Path::new(value)
+                    .canonicalize()
+                    .ok()
+                    .filter(|d| d.is_dir())
+                    .with_context(|| {
+                        format!("--build-context {name}: {value} is not a directory")
+                    })?;
+                named_dirs.insert(name.to_owned(), dir);
+            }
+        }
+    }
+    // What is in such a directory is read when it is copied, not
+    // remembered: its identity is this build, so no earlier one's
+    // layer is ever taken for it.
+    let this_build = format!("{}-{:?}", std::process::id(), std::time::SystemTime::now());
     let target = args.warm.map(|k| k.to_string()).or(args.target.clone());
     if let Some(target) = &target {
         // The file up to the end of the target stage is the whole build.
@@ -6066,6 +6111,12 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                                 from_identity = stages[i].chain.clone();
                                 stages[i].built.layers.clone()
                             }
+                            // A directory given by name: one layer, as
+                            // far as copying out of it goes.
+                            None if named_dirs.contains_key(&f) => {
+                                from_identity = format!("context:{f}:{this_build}");
+                                vec![named_dirs[&f].clone()]
+                            }
                             None => {
                                 let image = match store.local(&f) {
                                     Some(i) => i,
@@ -6363,6 +6414,9 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                                     let f = build::expand(f, &vars);
                                     let layers = match find_stage(&stages, &f) {
                                         Some(s) => stages[s].built.layers.clone(),
+                                        None if named_dirs.contains_key(&f) => {
+                                            vec![named_dirs[&f].clone()]
+                                        }
                                         None => match store.local(&f) {
                                             Some(image) => image.layers,
                                             None => store.pull(&f, false)?.layers,
