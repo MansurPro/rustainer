@@ -15,7 +15,7 @@
 //! its own supervisor, which is what a restart policy of `any` means
 //! anyway.
 // ponytail: one node. `swarm join`, overlay networks across machines,
-// the routing mesh, raft, secrets and configs are refused or absent,
+// the routing mesh and raft are refused or absent,
 // and a published port is bound by a service's first replica only -
 // there is no load balancer in front of the others. A second node is
 // where each of those starts to mean something.
@@ -55,8 +55,14 @@ fn replicas(spec: &Value) -> u64 {
 
 impl Server {
     fn swarm_dir(&self) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
         let dir = self.note_path("x").with_file_name("swarm");
-        let _ = std::fs::create_dir_all(dir.join("services"));
+        for sub in ["services", "secrets", "configs", "tasks"] {
+            let _ = std::fs::create_dir_all(dir.join(sub));
+        }
+        // Secrets are kept here as they were given. What keeps them is
+        // this directory being its owner's alone.
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         dir
     }
 
@@ -233,6 +239,107 @@ impl Server {
     fn remove_task(&self, name: &str) {
         let _ = self.capture(&["rm", "--force", name]);
         let _ = std::fs::remove_file(self.note_path(name));
+        // And the copies of secrets and configs that were its own.
+        if let Some(task) = name.rsplit('.').next() {
+            let _ = std::fs::remove_dir_all(self.swarm_dir().join("tasks").join(task));
+        }
+    }
+
+    /// The stored secrets or configs (`kind` is which).
+    fn objects(&self, kind: &str) -> Vec<Value> {
+        let mut out: Vec<Value> = std::fs::read_dir(self.swarm_dir().join(kind))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+            .collect();
+        out.sort_by_key(|o: &Value| o["Spec"]["Name"].as_str().map(str::to_owned));
+        out
+    }
+
+    fn object(&self, kind: &str, token: &str) -> Option<Value> {
+        self.objects(kind)
+            .into_iter()
+            .find(|o| o["ID"] == token || o["Spec"]["Name"] == token)
+    }
+
+    /// A secret or config as a client is shown it: a config with its
+    /// data, a secret never.
+    fn object_shown(kind: &str, o: &Value) -> Value {
+        let mut spec = o["Spec"].clone();
+        if kind == "secrets"
+            && let Some(s) = spec.as_object_mut()
+        {
+            s.remove("Data");
+        }
+        json!({
+            "ID": o["ID"], "Version": o["Version"],
+            "CreatedAt": rfc3339(o["CreatedAt"].as_u64().unwrap_or(0)),
+            "UpdatedAt": rfc3339(o["UpdatedAt"].as_u64().unwrap_or(0)),
+            "Spec": spec,
+        })
+    }
+
+    /// The services whose tasks are given a secret or config.
+    fn users_of(&self, kind: &str, id: &str) -> Vec<String> {
+        let (list, key) = match kind {
+            "secrets" => ("Secrets", "SecretID"),
+            _ => ("Configs", "ConfigID"),
+        };
+        self.services()
+            .iter()
+            .filter(|s| {
+                s["Spec"]["TaskTemplate"]["ContainerSpec"][list]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|r| r[key] == id))
+            })
+            .filter_map(|s| s["Spec"]["Name"].as_str().map(str::to_owned))
+            .collect()
+    }
+
+    /// Give a task its secrets and configs: each written out for this
+    /// task alone, with the owner and mode the service asked for, and
+    /// bound into the container read-only. `Err` if one is not there.
+    fn task_files(&self, c: &Value, task_id: &str) -> Result<Vec<Value>, String> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.swarm_dir().join("tasks").join(task_id);
+        let mut binds = Vec::new();
+        for (kind, list, key, base) in [
+            ("secrets", "Secrets", "SecretID", "/run/secrets/"),
+            ("configs", "Configs", "ConfigID", "/"),
+        ] {
+            for (n, wanted) in c[list].as_array().into_iter().flatten().enumerate() {
+                let id = wanted[key].as_str().unwrap_or("");
+                let stored = self
+                    .object(kind, id)
+                    .ok_or_else(|| format!("{} {id} not found", &kind[..kind.len() - 1]))?;
+                let data = unbase64(stored["Spec"]["Data"].as_str().unwrap_or(""))
+                    .ok_or_else(|| format!("{} {id} is not readable", &kind[..kind.len() - 1]))?;
+                let file = &wanted["File"];
+                let name = file["Name"].as_str().unwrap_or("");
+                // A name, or a path of the service's choosing. Either
+                // way it ends up a word in a `-v`, so no colons.
+                let target = match name.starts_with('/') {
+                    true => name.to_owned(),
+                    false => format!("{base}{name}"),
+                };
+                if name.is_empty()
+                    || target.contains([':', '\n'])
+                    || target.split('/').any(|p| p == "..")
+                {
+                    return Err(format!("{name:?} is not somewhere a file can be put"));
+                }
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let path = dir.join(format!("{kind}-{n}"));
+                std::fs::write(&path, data).map_err(|e| e.to_string())?;
+                let mode = file["Mode"].as_u64().map_or(0o444, |m| m as u32 & 0o777);
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode));
+                let id_of = |k: &str| file[k].as_str().and_then(|v| v.parse::<u32>().ok());
+                let _ = std::os::unix::fs::chown(&path, id_of("UID"), id_of("GID"));
+                binds.push(json!(format!("{}:{target}:ro", path.display())));
+            }
+        }
+        Ok(binds)
     }
 
     /// Start one task of a service in a slot. `Err` is why it did not.
@@ -316,6 +423,7 @@ impl Server {
             Some("on-failure") => "on-failure",
             _ => "always",
         };
+        let binds = self.task_files(c, &task_id)?;
         let mut b = [0u8; 32];
         let _ = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
         let container = json!({
@@ -327,6 +435,7 @@ impl Server {
             "Labels": labels,
             "HostConfig": {
                 "NetworkMode": network,
+                "Binds": binds,
                 "Mounts": c["Mounts"],
                 "PortBindings": ports,
                 "RestartPolicy": { "Name": restart },
@@ -340,7 +449,7 @@ impl Server {
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (code, _, err) = self.capture(&args);
         if code != 0 {
-            let _ = std::fs::remove_file(self.note_path(&name));
+            self.remove_task(&name);
             return Err(String::from_utf8_lossy(&err).trim().to_owned());
         }
         Ok(())
@@ -711,9 +820,100 @@ impl Server {
                     None => fail(stream, 404, &format!("task {id} not found")),
                 }
             }
-            // Nothing of either is kept here, and a stack asks before
-            // it removes what it made.
-            ("GET", ["secrets" | "configs"]) => ok(stream, 200, &json!([])),
+            ("POST", [kind @ ("secrets" | "configs"), "create"]) => {
+                let one = &kind[..kind.len() - 1];
+                let spec: Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return fail(stream, 400, &format!("bad JSON: {e}")),
+                };
+                let name = spec["Name"].as_str().unwrap_or("");
+                if !is_name(name) || name.contains(['/', ':', '@']) {
+                    return fail(stream, 400, &format!("not a valid {one} name: {name:?}"));
+                }
+                if unbase64(spec["Data"].as_str().unwrap_or("")).is_none() {
+                    return fail(stream, 400, &format!("the {one}'s data is not base64"));
+                }
+                if self.object(kind, name).is_some() {
+                    return fail(
+                        stream,
+                        409,
+                        &format!(
+                            "rpc error: code = AlreadyExists desc = {one} {name} already exists"
+                        ),
+                    );
+                }
+                let made = json!({
+                    "ID": swarm_id(), "Version": { "Index": 1 },
+                    "CreatedAt": now(), "UpdatedAt": now(),
+                    "Spec": { "Name": name, "Labels": labels_of(Some(&spec)), "Data": spec["Data"] },
+                });
+                use std::os::unix::fs::OpenOptionsExt;
+                let path = self
+                    .swarm_dir()
+                    .join(kind)
+                    .join(format!("{}.json", made["ID"].as_str().unwrap_or("")));
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(path)
+                    .and_then(|mut f| f.write_all(made.to_string().as_bytes()))?;
+                ok(stream, 201, &json!({ "ID": made["ID"] }))
+            }
+            ("GET", [kind @ ("secrets" | "configs")]) => {
+                let listed = keep(
+                    self.objects(kind),
+                    &filters(req),
+                    &[
+                        ("label", |o, v| has_label(&o["Spec"]["Labels"], v)),
+                        ("name", |o, v| {
+                            o["Spec"]["Name"].as_str().is_some_and(|n| n.starts_with(v))
+                        }),
+                        ("id", |o, v| {
+                            o["ID"].as_str().is_some_and(|i| i.starts_with(v))
+                        }),
+                    ],
+                );
+                match listed {
+                    Ok(l) => ok(
+                        stream,
+                        200,
+                        &Value::Array(l.iter().map(|o| Self::object_shown(kind, o)).collect()),
+                    ),
+                    Err(e) => fail(stream, 400, &e),
+                }
+            }
+            ("GET", [kind @ ("secrets" | "configs"), id]) => match self.object(kind, id) {
+                Some(o) => ok(stream, 200, &Self::object_shown(kind, &o)),
+                None => fail(
+                    stream,
+                    404,
+                    &format!("{} {id} not found", &kind[..kind.len() - 1]),
+                ),
+            },
+            ("DELETE", [kind @ ("secrets" | "configs"), id]) => {
+                let one = &kind[..kind.len() - 1];
+                let Some(o) = self.object(kind, id) else {
+                    return fail(stream, 404, &format!("{one} {id} not found"));
+                };
+                let oid = o["ID"].as_str().unwrap_or("");
+                let users = self.users_of(kind, oid);
+                if !users.is_empty() {
+                    return fail(
+                        stream,
+                        400,
+                        &format!(
+                            "rpc error: code = InvalidArgument desc = {one} '{}' is in use by the following service{}: {}",
+                            o["Spec"]["Name"].as_str().unwrap_or(""),
+                            if users.len() > 1 { "s" } else { "" },
+                            users.join(", ")
+                        ),
+                    );
+                }
+                let _ =
+                    std::fs::remove_file(self.swarm_dir().join(kind).join(format!("{oid}.json")));
+                empty(stream, 204)
+            }
             (method, _) => fail(
                 stream,
                 501,
