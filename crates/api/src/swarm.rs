@@ -9,11 +9,12 @@
 //! Swarm's own labels, which is how a list of tasks is a list of
 //! containers and nothing is kept in two places.
 //!
-//! There is no daemon here to watch the services, so they are brought
-//! to what was asked for when something is asked: on create, update,
-//! scale and remove. Between those a task that dies is restarted by
-//! its own supervisor, which is what a restart policy of `any` means
-//! anyway.
+//! Services are brought to what was asked for when something is asked
+//! (create, update, scale, remove) and again every few seconds for as
+//! long as the server runs, which is what replaces a task that has
+//! gone. With the server stopped there is nobody to do that, and a
+//! task that dies is still restarted by its own supervisor, which is
+//! what a restart policy of `any` means.
 // ponytail: one node. `swarm join`, overlay networks across machines,
 // and raft are refused or absent, and a published port is a small
 // proxy of this engine's own, taking TCP connections round-robin to
@@ -32,6 +33,12 @@ fn swarm_id() -> String {
     b.iter()
         .map(|x| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[usize::from(*x) % 36]))
         .collect()
+}
+
+/// Held by whoever is changing what a service's tasks are.
+fn changing() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn now() -> u64 {
@@ -91,6 +98,28 @@ impl Server {
             "Status": { "State": "ready", "Addr": "127.0.0.1" },
             "ManagerStatus": { "Leader": true, "Reachability": "reachable", "Addr": "127.0.0.1:2377" },
         })
+    }
+
+    /// Keep the services as they were asked to be, for as long as this
+    /// server runs: a task that has gone is replaced, and a published
+    /// port whose proxy has gone gets another. Swarm's managers do this
+    /// always; a server that is not running cannot, and the tasks' own
+    /// restart policies are what is left then.
+    pub(super) fn swarm_watch(&self) {
+        // Looked for without being made: most servers never have one.
+        let marker = self
+            .note_path("x")
+            .with_file_name("swarm")
+            .join("swarm.json");
+        loop {
+            std::thread::sleep(Duration::from_secs(3));
+            if !marker.exists() {
+                continue;
+            }
+            for service in self.services() {
+                let _ = self.reconcile(service["ID"].as_str().unwrap_or(""));
+            }
+        }
     }
 
     /// What `docker info` says of the swarm.
@@ -320,9 +349,15 @@ impl Server {
             std::fs::write(mesh.join(format!("{port}.tasks")), tasks).map_err(|e| e.to_string())?;
             held.push(port.clone());
             let ready = mesh.join(format!("{port}.pid"));
-            if !owner.is_empty() && ready.exists() {
+            // Still holding the port: the pid on record is a proxy.
+            let alive = std::fs::read_to_string(&ready)
+                .ok()
+                .and_then(|p| std::fs::read(format!("/proc/{}/cmdline", p.trim())).ok())
+                .is_some_and(|c| String::from_utf8_lossy(&c).contains("mesh-proxy"));
+            if !owner.is_empty() && alive {
                 continue;
             }
+            let _ = std::fs::remove_file(&ready);
             use std::os::unix::process::CommandExt;
             let mut cmd = std::process::Command::new(&self.exe);
             if let Some(root) = &self.root_arg {
@@ -555,8 +590,15 @@ impl Server {
     /// one running task of the current specification in each slot, and
     /// none beyond. One slot at a time, the old task stopped before
     /// the new one starts - Swarm's own default order for an update.
-    fn reconcile(&self, service: &Value) -> Vec<String> {
-        let id = service["ID"].as_str().unwrap_or("");
+    fn reconcile(&self, id: &str) -> Vec<String> {
+        // One at a time, and always from what is stored now: a command
+        // and the watcher may both want the same service, and whichever
+        // comes second must not put back what the first replaced.
+        let _one = changing();
+        let Some(service) = self.service(id) else {
+            return Vec::new();
+        };
+        let service = &service;
         let spec = &service["Spec"];
         // What a task is made from. A change of scale alone is not a
         // change to any task.
@@ -572,9 +614,12 @@ impl Server {
         let mut problems = Vec::new();
         for slot in 1..=want {
             let here: Vec<_> = existing.iter().filter(|t| t.0 == slot).collect();
+            // A task that was told to run once and has, is done; it is
+            // not a task that died.
+            let once = spec["TaskTemplate"]["RestartPolicy"]["Condition"] == "none";
             let keep = here
                 .iter()
-                .find(|t| t.2 == hash && t.3)
+                .find(|t| t.2 == hash && (t.3 || once))
                 .map(|t| t.1.clone());
             for t in here.iter().filter(|t| Some(&t.1) != keep.as_ref()) {
                 self.remove_task(&t.1);
@@ -641,6 +686,8 @@ impl Server {
                         "You are attempting to leave the swarm on a node that is participating as a manager. Removing the last manager erases all current state of the swarm. Use `--force` to ignore this message.",
                     );
                 }
+                let _one = changing();
+                let _ = std::fs::remove_dir_all(self.swarm_dir().join("services"));
                 for s in &services {
                     let sid = s["ID"].as_str().unwrap_or("");
                     for t in self.task_containers(sid) {
@@ -720,7 +767,7 @@ impl Server {
                     "CreatedAt": now(), "UpdatedAt": now(), "Spec": spec,
                 });
                 self.save_service(&service)?;
-                let warnings = self.reconcile(&service);
+                let warnings = self.reconcile(service["ID"].as_str().unwrap_or(""));
                 ok(
                     stream,
                     201,
@@ -832,7 +879,7 @@ impl Server {
                 service["Version"]["Index"] = json!(version + 1);
                 service["UpdatedAt"] = json!(now());
                 self.save_service(&service)?;
-                let warnings = self.reconcile(&service);
+                let warnings = self.reconcile(service["ID"].as_str().unwrap_or(""));
                 ok(
                     stream,
                     200,
@@ -844,15 +891,19 @@ impl Server {
                     return fail(stream, 404, &format!("service {id} not found"));
                 };
                 let sid = service["ID"].as_str().unwrap_or("");
-                for t in self.task_containers(sid) {
-                    self.remove_task(&t.1);
-                }
-                self.unpublish_all(sid, &[]);
+                // The specification first, and under the same lock as
+                // the watcher: gone before its tasks are, so nothing
+                // can decide they are missing and start them again.
+                let _one = changing();
                 let _ = std::fs::remove_file(
                     self.swarm_dir()
                         .join("services")
                         .join(format!("{sid}.json")),
                 );
+                for t in self.task_containers(sid) {
+                    self.remove_task(&t.1);
+                }
+                self.unpublish_all(sid, &[]);
                 empty(stream, 200)
             }
             ("GET", ["tasks"]) => {

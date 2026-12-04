@@ -487,10 +487,11 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   no UDP, no health checks beyond whether a task accepts, and it
   copies bytes rather than rewriting packets. Secrets are stored as files only their owner can read, not
   encrypted as Swarm's are, and a task gets its own read-only copy
-  bound in rather than an in-memory filesystem. Nothing
-  watches the services between commands: a task that dies is restarted
-  by its own supervisor, and one that is removed by hand stays removed
-  until the service is next updated or scaled.
+  bound in rather than an in-memory filesystem. The services are watched only
+  while `rustainer serve` runs, which then replaces a task that has
+  gone every few seconds; with it stopped, a task that dies is
+  restarted by its own supervisor and one removed by hand stays
+  removed until the server is next started.
 - **Plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
 - **Most of BuildKit.** `docker build` and `docker compose build` work
   as their CLIs now send them, in BuildKit's protocol - but what answers
