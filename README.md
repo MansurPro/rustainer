@@ -79,7 +79,8 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
 
 ## What it does not do
 
-Swarm, plugins, Windows containers, cgroup v1, checkpoint/restore, and
+A swarm of more than one machine, plugins, Windows containers, cgroup v1,
+checkpoint/restore, and
 BuildKit's extras (cache import and export, multi-platform builds, build
 graphs sent as LLB). It is a young project: Docker has a decade of
 production hardening that this does not. [`research/COMPARISON.md`](research/COMPARISON.md)
@@ -87,7 +88,7 @@ keeps the full list of gaps, including the ones measuring found.
 
 ## Tested the hard way
 
-28 stage tests, about 1000 assertions, each reading kernel state back from
+29 stage tests, about 1100 assertions, each reading kernel state back from
 **inside** the container rather than trusting what a command printed. Every
 pull request runs all of them on CI, as root and as an unprivileged user.
 
@@ -138,6 +139,7 @@ is easier to reason about once the process model is not also in question.
 | 26 | Docker Compose itself, unmodified, drives this engine | **Done** |
 | 27 | `pause`, and `cp` done from inside the container | **Done** |
 | 28 | `commit`, `save`, `load` and `import`, exchanged with Docker | **Done** |
+| 29 | Swarm mode, for a swarm of one: `swarm`, `service`, `stack` | **Done** |
 
 The eleven-stage ladder of `research/pass-2/RND.md` §17 is complete.
 Stages 12 onwards are the additive work §19 held back until the mechanisms
@@ -662,7 +664,13 @@ recreating a service whose configuration changed, `build` and `run`,
 `stop` and `down -v`. A service is reached by its name through
 `--network-alias`, which is a line in its peers' `/etc/hosts`.
 Everything else is answered with a 501 that names the request, so a
-tool finds out at the call that is missing: swarm, for one.
+tool finds out at the call that is missing. `docker swarm`, `docker
+service` and `docker stack` work for a swarm of one: this machine is
+the node and the manager, a service is a stored specification, and its
+tasks are this engine's containers, started, scaled and replaced when
+a command asks. Joining a second machine, overlay networks between
+machines, the routing mesh, and secrets and configs are refused or
+absent, and a published port is held by a service's first replica.
 `docker build` as the CLI does it today - `docker buildx build`, in
 BuildKit's protocol - works: gRPC over HTTP/2 on two connections, one
 of them reversed so that this server asks the client for the

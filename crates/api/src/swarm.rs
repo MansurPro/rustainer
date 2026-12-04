@@ -1,0 +1,768 @@
+//! Swarm mode, for a swarm of one.
+//!
+//! `docker swarm`, `docker service` and `docker stack` describe what
+//! should be running and leave it to managers to make it so across a
+//! cluster. This is the same API with this machine as the whole
+//! cluster: one node, a manager, and services whose replicas are
+//! containers of this engine. A service is a stored specification; a
+//! task is a container named `<service>.<slot>.<task id>` that carries
+//! Swarm's own labels, which is how a list of tasks is a list of
+//! containers and nothing is kept in two places.
+//!
+//! There is no daemon here to watch the services, so they are brought
+//! to what was asked for when something is asked: on create, update,
+//! scale and remove. Between those a task that dies is restarted by
+//! its own supervisor, which is what a restart policy of `any` means
+//! anyway.
+// ponytail: one node. `swarm join`, overlay networks across machines,
+// the routing mesh, raft, secrets and configs are refused or absent,
+// and a published port is bound by a service's first replica only -
+// there is no load balancer in front of the others. A second node is
+// where each of those starts to mean something.
+
+use super::*;
+
+const NOT_A_MANAGER: &str = "This node is not a swarm manager. Use \"docker swarm init\" or \
+     \"docker swarm join\" to connect this node to swarm and try again.";
+
+/// An id as Swarm makes them: twenty-five lower-case letters and digits.
+fn swarm_id() -> String {
+    let mut b = [0u8; 25];
+    let _ = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+    b.iter()
+        .map(|x| char::from(b"abcdefghijklmnopqrstuvwxyz0123456789"[usize::from(*x) % 36]))
+        .collect()
+}
+
+fn now() -> u64 {
+    rustainer_core::state::now()
+}
+
+/// The image a task runs. A client pins a tag to the digest a registry
+/// gave for it (`alpine:3.21@sha256:...`); the tag is what this store
+/// knows the image by.
+fn task_image(image: &str) -> &str {
+    match image.split_once('@') {
+        Some((tagged, _)) if tagged.rsplit('/').next().is_some_and(|n| n.contains(':')) => tagged,
+        _ => image,
+    }
+}
+
+fn replicas(spec: &Value) -> u64 {
+    // No number given, or `global`: one a node, and there is one node.
+    spec["Mode"]["Replicated"]["Replicas"].as_u64().unwrap_or(1)
+}
+
+impl Server {
+    fn swarm_dir(&self) -> PathBuf {
+        let dir = self.note_path("x").with_file_name("swarm");
+        let _ = std::fs::create_dir_all(dir.join("services"));
+        dir
+    }
+
+    fn swarm(&self) -> Option<Value> {
+        serde_json::from_slice(&std::fs::read(self.swarm_dir().join("swarm.json")).ok()?).ok()
+    }
+
+    fn node(&self, swarm: &Value) -> Value {
+        let sys = self.system();
+        let created = rfc3339(swarm["CreatedAt"].as_u64().unwrap_or(0));
+        json!({
+            "ID": swarm["NodeID"],
+            "Version": { "Index": 1 },
+            "CreatedAt": created, "UpdatedAt": created,
+            "Spec": { "Labels": {}, "Role": "manager", "Availability": "active" },
+            "Description": {
+                "Hostname": sys["hostname"].as_str().unwrap_or("rustainer"),
+                "Platform": { "Architecture": std::env::consts::ARCH, "OS": "linux" },
+                "Resources": {
+                    "NanoCPUs": std::thread::available_parallelism().map_or(1, |n| n.get()) as u64
+                        * 1_000_000_000,
+                    "MemoryBytes": 0,
+                },
+                "Engine": { "EngineVersion": env!("CARGO_PKG_VERSION"), "Plugins": [] },
+            },
+            "Status": { "State": "ready", "Addr": "127.0.0.1" },
+            "ManagerStatus": { "Leader": true, "Reachability": "reachable", "Addr": "127.0.0.1:2377" },
+        })
+    }
+
+    /// What `docker info` says of the swarm.
+    pub(super) fn swarm_info(&self) -> Value {
+        match self.swarm() {
+            None => json!({ "LocalNodeState": "inactive" }),
+            Some(s) => json!({
+                "NodeID": s["NodeID"], "NodeAddr": "127.0.0.1",
+                "LocalNodeState": "active", "ControlAvailable": true, "Error": "",
+                "RemoteManagers": [{ "NodeID": s["NodeID"], "Addr": "127.0.0.1:2377" }],
+                "Nodes": 1, "Managers": 1,
+                "Cluster": { "ID": s["ID"] },
+            }),
+        }
+    }
+
+    fn services(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = std::fs::read_dir(self.swarm_dir().join("services"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok())
+            .collect();
+        out.sort_by_key(|s: &Value| s["Spec"]["Name"].as_str().map(str::to_owned));
+        out
+    }
+
+    /// A service by its id, its name, or the start of its id.
+    fn service(&self, token: &str) -> Option<Value> {
+        let all = self.services();
+        all.iter()
+            .find(|s| s["ID"] == token || s["Spec"]["Name"] == token)
+            .or_else(|| {
+                let mut by_prefix = all.iter().filter(|s| {
+                    !token.is_empty() && s["ID"].as_str().is_some_and(|i| i.starts_with(token))
+                });
+                let one = by_prefix.next()?;
+                by_prefix.next().is_none().then_some(one)
+            })
+            .cloned()
+    }
+
+    fn save_service(&self, service: &Value) -> std::io::Result<()> {
+        let id = service["ID"].as_str().unwrap_or("");
+        std::fs::write(
+            self.swarm_dir().join("services").join(format!("{id}.json")),
+            service.to_string(),
+        )
+    }
+
+    /// A service as a client is shown it.
+    fn shown(&self, service: &Value, with_status: bool) -> Value {
+        let mut s = json!({
+            "ID": service["ID"], "Version": service["Version"],
+            "CreatedAt": rfc3339(service["CreatedAt"].as_u64().unwrap_or(0)),
+            "UpdatedAt": rfc3339(service["UpdatedAt"].as_u64().unwrap_or(0)),
+            "Spec": service["Spec"],
+            "Endpoint": {
+                "Spec": service["Spec"]["EndpointSpec"],
+                "Ports": service["Spec"]["EndpointSpec"]["Ports"],
+            },
+        });
+        if service["PreviousSpec"].is_object() {
+            s["PreviousSpec"] = service["PreviousSpec"].clone();
+        }
+        if with_status {
+            let running = self
+                .tasks_of(service)
+                .iter()
+                .filter(|t| t["Status"]["State"] == "running")
+                .count();
+            s["ServiceStatus"] = json!({
+                "RunningTasks": running,
+                "DesiredTasks": replicas(&service["Spec"]),
+                "CompletedTasks": 0,
+            });
+        }
+        s
+    }
+
+    /// The containers that are a service's tasks: `(slot, name, spec
+    /// hash, running)` each.
+    fn task_containers(&self, service_id: &str) -> Vec<(u64, String, String, bool)> {
+        self.docker_ps(true)
+            .into_iter()
+            .filter(|c| c["Labels"]["com.docker.swarm.service.id"] == service_id)
+            .map(|c| {
+                let label = |k: &str| c["Labels"][k].as_str().unwrap_or("").to_owned();
+                (
+                    label("rustainer.swarm.slot").parse().unwrap_or(0),
+                    c["Names"][0]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim_start_matches('/')
+                        .to_owned(),
+                    label("rustainer.swarm.spec"),
+                    c["State"] == "running",
+                )
+            })
+            .collect()
+    }
+
+    /// A service's tasks, as Swarm describes a task.
+    fn tasks_of(&self, service: &Value) -> Vec<Value> {
+        let id = service["ID"].as_str().unwrap_or("");
+        let node = self
+            .swarm()
+            .map(|s| s["NodeID"].clone())
+            .unwrap_or_default();
+        let mut tasks: Vec<Value> = self
+            .docker_ps(true)
+            .into_iter()
+            .filter(|c| c["Labels"]["com.docker.swarm.service.id"] == id)
+            .map(|c| {
+                let running = c["State"] == "running";
+                let created = rfc3339(c["Created"].as_u64().unwrap_or(0));
+                let state = match (running, c["State"].as_str()) {
+                    (true, _) => "running",
+                    (_, Some("created")) => "preparing",
+                    // Stopped and still here: it failed, or was told to stop.
+                    _ => "failed",
+                };
+                json!({
+                    "ID": c["Labels"]["com.docker.swarm.task.id"],
+                    "Version": { "Index": 1 },
+                    "CreatedAt": created, "UpdatedAt": created,
+                    "Labels": {},
+                    "Spec": service["Spec"]["TaskTemplate"],
+                    "ServiceID": id,
+                    "Slot": c["Labels"]["rustainer.swarm.slot"].as_str().and_then(|s| s.parse::<u64>().ok()),
+                    "NodeID": node,
+                    "Status": {
+                        "Timestamp": created, "State": state,
+                        "Message": if running { "started" } else { "stopped" },
+                        "ContainerStatus": { "ContainerID": c["Id"], "ExitCode": 0 },
+                        "PortStatus": {},
+                    },
+                    "DesiredState": "running",
+                })
+            })
+            .collect();
+        tasks.sort_by_key(|t| t["Slot"].as_u64());
+        tasks
+    }
+
+    fn remove_task(&self, name: &str) {
+        let _ = self.capture(&["rm", "--force", name]);
+        let _ = std::fs::remove_file(self.note_path(name));
+    }
+
+    /// Start one task of a service in a slot. `Err` is why it did not.
+    fn start_task(&self, service: &Value, slot: u64, hash: &str) -> Result<(), String> {
+        let spec = &service["Spec"];
+        let template = &spec["TaskTemplate"];
+        let c = &template["ContainerSpec"];
+        let (service_id, service_name) = (
+            service["ID"].as_str().unwrap_or(""),
+            spec["Name"].as_str().unwrap_or(""),
+        );
+        let image = task_image(c["Image"].as_str().unwrap_or(""));
+        if !is_name(image) {
+            return Err(format!("not a valid image: {image}"));
+        }
+        if Store::new(Store::default_root()).local(image).is_none() {
+            let (code, _, err) = self.capture(&["pull", image]);
+            if code != 0 {
+                return Err(format!(
+                    "pulling {image}: {}",
+                    String::from_utf8_lossy(&err).trim()
+                ));
+            }
+        }
+        let task_id = swarm_id();
+        let name = format!("{service_name}.{slot}.{task_id}");
+        let mut labels = match c["Labels"].as_object() {
+            Some(l) => l.clone(),
+            None => serde_json::Map::new(),
+        };
+        let node = self
+            .swarm()
+            .map(|s| s["NodeID"].clone())
+            .unwrap_or_default();
+        for (k, v) in [
+            ("com.docker.swarm.node.id", node),
+            ("com.docker.swarm.service.id", json!(service_id)),
+            ("com.docker.swarm.service.name", json!(service_name)),
+            ("com.docker.swarm.task.id", json!(task_id)),
+            ("com.docker.swarm.task.name", json!(name)),
+            ("rustainer.swarm.slot", json!(slot.to_string())),
+            ("rustainer.swarm.spec", json!(hash)),
+        ] {
+            labels.insert(k.to_owned(), v);
+        }
+        // The first network it was put on, or the default bridge. On
+        // either, the service's name is a name its tasks answer to.
+        let attached = &template["Networks"][0];
+        let network = attached["Target"]
+            .as_str()
+            .filter(|n| is_name(n))
+            .unwrap_or("bridge");
+        let mut aliases = vec![json!(service_name)];
+        aliases.extend(
+            attached["Aliases"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .cloned(),
+        );
+        // One replica can hold a host port; see the note at the top.
+        let mut ports = serde_json::Map::new();
+        if slot == 1 {
+            for p in spec["EndpointSpec"]["Ports"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                if let (Some(target), Some(published)) =
+                    (p["TargetPort"].as_u64(), p["PublishedPort"].as_u64())
+                {
+                    ports.insert(
+                        format!("{target}/tcp"),
+                        json!([{ "HostPort": published.to_string() }]),
+                    );
+                }
+            }
+        }
+        let restart = match template["RestartPolicy"]["Condition"].as_str() {
+            Some("none") => "no",
+            Some("on-failure") => "on-failure",
+            _ => "always",
+        };
+        let mut b = [0u8; 32];
+        let _ = File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut b));
+        let container = json!({
+            "Id": b.iter().map(|x| format!("{x:02x}")).collect::<String>(),
+            "CreatedAt": now(),
+            "Image": image,
+            "Entrypoint": c["Command"], "Cmd": c["Args"], "Env": c["Env"],
+            "WorkingDir": c["Dir"], "User": c["User"], "Hostname": c["Hostname"],
+            "Labels": labels,
+            "HostConfig": {
+                "NetworkMode": network,
+                "Mounts": c["Mounts"],
+                "PortBindings": ports,
+                "RestartPolicy": { "Name": restart },
+                "Memory": template["Resources"]["Limits"]["MemoryBytes"],
+                "NanoCpus": template["Resources"]["Limits"]["NanoCPUs"],
+            },
+            "NetworkingConfig": { "EndpointsConfig": { network: { "Aliases": aliases } } },
+        });
+        std::fs::write(self.note_path(&name), container.to_string()).map_err(|e| e.to_string())?;
+        let args = Self::run_args(&name, &container);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (code, _, err) = self.capture(&args);
+        if code != 0 {
+            let _ = std::fs::remove_file(self.note_path(&name));
+            return Err(String::from_utf8_lossy(&err).trim().to_owned());
+        }
+        Ok(())
+    }
+
+    /// Bring a service's containers to what its specification says:
+    /// one running task of the current specification in each slot, and
+    /// none beyond. One slot at a time, the old task stopped before
+    /// the new one starts - Swarm's own default order for an update.
+    fn reconcile(&self, service: &Value) -> Vec<String> {
+        let id = service["ID"].as_str().unwrap_or("");
+        let spec = &service["Spec"];
+        // What a task is made from. A change of scale alone is not a
+        // change to any task.
+        let hash = rustainer_image::registry::sha256_hex(
+            format!(
+                "{}{}{}",
+                spec["TaskTemplate"], spec["EndpointSpec"], spec["Name"]
+            )
+            .as_bytes(),
+        );
+        let want = replicas(spec);
+        let existing = self.task_containers(id);
+        let mut problems = Vec::new();
+        for slot in 1..=want {
+            let here: Vec<_> = existing.iter().filter(|t| t.0 == slot).collect();
+            let keep = here
+                .iter()
+                .find(|t| t.2 == hash && t.3)
+                .map(|t| t.1.clone());
+            for t in here.iter().filter(|t| Some(&t.1) != keep.as_ref()) {
+                self.remove_task(&t.1);
+            }
+            if keep.is_none()
+                && let Err(why) = self.start_task(service, slot, &hash)
+            {
+                problems.push(format!(
+                    "{}.{slot}: {why}",
+                    spec["Name"].as_str().unwrap_or("")
+                ));
+            }
+        }
+        for t in existing.iter().filter(|t| t.0 > want || t.0 == 0) {
+            self.remove_task(&t.1);
+        }
+        if want > 1
+            && spec["EndpointSpec"]["Ports"]
+                .as_array()
+                .is_some_and(|p| !p.is_empty())
+        {
+            problems.push(
+                "rustainer publishes a service's ports on its first replica only: there is no \
+                 routing mesh to spread them"
+                    .to_owned(),
+            );
+        }
+        problems
+    }
+
+    /// Every request under `/swarm`, `/nodes`, `/services`, `/tasks`
+    /// and their neighbours.
+    pub(super) fn swarm_route(
+        &self,
+        stream: &mut TcpStream,
+        req: &http::Request,
+        parts: &[&str],
+    ) -> std::io::Result<()> {
+        let swarm = self.swarm();
+        match (req.method.as_str(), parts) {
+            ("POST", ["swarm", "init"]) => {
+                if swarm.is_some() {
+                    return fail(
+                        stream,
+                        503,
+                        "This node is already part of a swarm. Use \"docker swarm leave\" to leave this swarm and join another one.",
+                    );
+                }
+                let node = swarm_id();
+                let token = |role: &str| format!("SWMTKN-1-{}-{}-{role}", swarm_id(), swarm_id());
+                let made = json!({
+                    "ID": swarm_id(), "NodeID": node, "CreatedAt": now(),
+                    "JoinTokens": { "Worker": token("worker"), "Manager": token("manager") },
+                });
+                std::fs::write(self.swarm_dir().join("swarm.json"), made.to_string())?;
+                ok(stream, 200, &json!(node))
+            }
+            ("POST", ["swarm", "join"]) => fail(
+                stream,
+                501,
+                "rustainer's swarm is this one machine: it has no other managers to join and takes no workers",
+            ),
+            ("POST", ["swarm", "leave"]) => {
+                let Some(_) = swarm else {
+                    return fail(stream, 503, "This node is not part of a swarm");
+                };
+                let services = self.services();
+                if !services.is_empty() && !truthy(req.param("force")) {
+                    return fail(
+                        stream,
+                        503,
+                        "You are attempting to leave the swarm on a node that is participating as a manager. Removing the last manager erases all current state of the swarm. Use `--force` to ignore this message.",
+                    );
+                }
+                for s in &services {
+                    for t in self.task_containers(s["ID"].as_str().unwrap_or("")) {
+                        self.remove_task(&t.1);
+                    }
+                }
+                let _ = std::fs::remove_dir_all(self.swarm_dir());
+                empty(stream, 200)
+            }
+            // What a client asks before it creates a service: the
+            // image's digest and platforms, to pin and to place by.
+            // Answered for an image that is here; for one that is not,
+            // the client goes on without, and says so.
+            ("GET", ["distribution", rest @ .., "json"]) if !rest.is_empty() => {
+                let name = rest.join("/");
+                match Store::new(Store::default_root()).local(&name) {
+                    Some(image) => ok(
+                        stream,
+                        200,
+                        &json!({
+                            "Descriptor": {
+                                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                                "digest": image.digest, "size": 0,
+                            },
+                            "Platforms": [{ "architecture": arch(), "os": "linux" }],
+                        }),
+                    ),
+                    None => fail(stream, 404, &format!("no such image here: {name}")),
+                }
+            }
+            (_, _) if swarm.is_none() => fail(stream, 503, NOT_A_MANAGER),
+            ("GET", ["swarm"]) => {
+                let s = swarm.unwrap_or_default();
+                let created = rfc3339(s["CreatedAt"].as_u64().unwrap_or(0));
+                ok(
+                    stream,
+                    200,
+                    &json!({
+                        "ID": s["ID"], "Version": { "Index": 1 },
+                        "CreatedAt": created, "UpdatedAt": created,
+                        "Spec": { "Name": "default", "Labels": {} },
+                        "JoinTokens": s["JoinTokens"],
+                        "RootRotationInProgress": false, "SubnetSize": 24, "DataPathPort": 4789,
+                    }),
+                )
+            }
+            ("GET", ["nodes"]) => ok(stream, 200, &json!([self.node(&swarm.unwrap_or_default())])),
+            ("GET", ["nodes", id]) => {
+                let node = self.node(&swarm.unwrap_or_default());
+                match *id == "self" || node["ID"].as_str().is_some_and(|n| n.starts_with(id)) {
+                    true => ok(stream, 200, &node),
+                    false => fail(stream, 404, &format!("node {id} not found")),
+                }
+            }
+            ("POST", ["services", "create"]) => {
+                let spec: Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return fail(stream, 400, &format!("bad JSON: {e}")),
+                };
+                let name = spec["Name"].as_str().unwrap_or("");
+                // A service's name becomes its containers' names.
+                if !is_name(name) || name.contains(['/', ':', '@']) {
+                    return fail(stream, 400, &format!("not a valid service name: {name:?}"));
+                }
+                if self.service(name).is_some() {
+                    return fail(
+                        stream,
+                        409,
+                        &format!(
+                            "rpc error: code = AlreadyExists desc = name conflicts with an existing object: service {name} already exists"
+                        ),
+                    );
+                }
+                let service = json!({
+                    "ID": swarm_id(), "Version": { "Index": 1 },
+                    "CreatedAt": now(), "UpdatedAt": now(), "Spec": spec,
+                });
+                self.save_service(&service)?;
+                let warnings = self.reconcile(&service);
+                ok(
+                    stream,
+                    201,
+                    &json!({ "ID": service["ID"], "Warnings": if warnings.is_empty() { Value::Null } else { json!(warnings) } }),
+                )
+            }
+            ("GET", ["services"]) => {
+                let with_status = truthy(req.param("status"));
+                let listed = keep(
+                    self.services(),
+                    &filters(req),
+                    &[
+                        ("label", |s, v| has_label(&s["Spec"]["Labels"], v)),
+                        ("name", |s, v| {
+                            s["Spec"]["Name"].as_str().is_some_and(|n| n.starts_with(v))
+                        }),
+                        ("id", |s, v| {
+                            s["ID"].as_str().is_some_and(|i| i.starts_with(v))
+                        }),
+                        ("mode", |s, v| {
+                            s["Spec"]["Mode"]
+                                .get(match v {
+                                    "global" => "Global",
+                                    _ => "Replicated",
+                                })
+                                .is_some()
+                        }),
+                    ],
+                );
+                match listed {
+                    Ok(l) => ok(
+                        stream,
+                        200,
+                        &Value::Array(l.iter().map(|s| self.shown(s, with_status)).collect()),
+                    ),
+                    Err(e) => fail(stream, 400, &e),
+                }
+            }
+            ("GET", ["services", id, "logs"]) => {
+                let Some(service) = self.service(id) else {
+                    return fail(stream, 404, &format!("service {id} not found"));
+                };
+                stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.docker.multiplexed-stream\r\n\
+                      Connection: close\r\n\r\n",
+                )?;
+                // ponytail: what each task has said so far, one task
+                // after another; not followed, and not interleaved by
+                // time. `docker logs <task's container>` follows one.
+                // With `details`, each line is led by where it came
+                // from, which is how the client names the task.
+                let details = truthy(req.param("details"));
+                let node = self
+                    .swarm()
+                    .and_then(|s| s["NodeID"].as_str().map(str::to_owned));
+                let sid = service["ID"].as_str().unwrap_or("").to_owned();
+                for t in self.task_containers(&sid) {
+                    let task = t.1.rsplit('.').next().unwrap_or("");
+                    let lead = format!(
+                        "com.docker.swarm.node.id={},com.docker.swarm.service.id={sid},com.docker.swarm.task.id={task} ",
+                        node.as_deref().unwrap_or("")
+                    );
+                    for (kind, path) in [
+                        (1u8, self.paths.stdout_log(&t.1)),
+                        (2, self.paths.stderr_log(&t.1)),
+                    ] {
+                        let bytes = std::fs::read(path).unwrap_or_default();
+                        let from = match req.param("tail").and_then(|n| n.parse::<usize>().ok()) {
+                            Some(n) => tail_start(&bytes, n),
+                            None => 0,
+                        };
+                        for line in bytes[from..].split_inclusive(|b| *b == b'\n') {
+                            match details {
+                                true => frame(stream, kind, &[lead.as_bytes(), line].concat())?,
+                                false => frame(stream, kind, line)?,
+                            }
+                        }
+                    }
+                }
+                stream.flush()
+            }
+            ("GET", ["services", id]) => match self.service(id) {
+                Some(s) => ok(stream, 200, &self.shown(&s, false)),
+                None => fail(stream, 404, &format!("service {id} not found")),
+            },
+            ("POST", ["services", id, "update"]) => {
+                let Some(mut service) = self.service(id) else {
+                    return fail(stream, 404, &format!("service {id} not found"));
+                };
+                let spec: Value = match serde_json::from_slice(&req.body) {
+                    Ok(v) => v,
+                    Err(e) => return fail(stream, 400, &format!("bad JSON: {e}")),
+                };
+                // The version a client read is the version it may
+                // change: two updates from one reading are one too many.
+                let version = service["Version"]["Index"].as_u64().unwrap_or(0);
+                if req.param("version").and_then(|v| v.parse::<u64>().ok()) != Some(version) {
+                    return fail(
+                        stream,
+                        400,
+                        "rpc error: code = Unknown desc = update out of sequence",
+                    );
+                }
+                if spec["Name"] != service["Spec"]["Name"] {
+                    return fail(stream, 400, "renaming services is not supported");
+                }
+                service["PreviousSpec"] = service["Spec"].take();
+                service["Spec"] = spec;
+                service["Version"]["Index"] = json!(version + 1);
+                service["UpdatedAt"] = json!(now());
+                self.save_service(&service)?;
+                let warnings = self.reconcile(&service);
+                ok(
+                    stream,
+                    200,
+                    &json!({ "Warnings": if warnings.is_empty() { Value::Null } else { json!(warnings) } }),
+                )
+            }
+            ("DELETE", ["services", id]) => {
+                let Some(service) = self.service(id) else {
+                    return fail(stream, 404, &format!("service {id} not found"));
+                };
+                let sid = service["ID"].as_str().unwrap_or("");
+                for t in self.task_containers(sid) {
+                    self.remove_task(&t.1);
+                }
+                let _ = std::fs::remove_file(
+                    self.swarm_dir()
+                        .join("services")
+                        .join(format!("{sid}.json")),
+                );
+                empty(stream, 200)
+            }
+            ("GET", ["tasks"]) => {
+                let services = self.services();
+                let mut tasks = Vec::new();
+                for s in &services {
+                    for mut t in self.tasks_of(s) {
+                        // For the filters below, which ask of a task
+                        // things only its service knows.
+                        t["Name"] = json!(format!(
+                            "{}.{}",
+                            s["Spec"]["Name"].as_str().unwrap_or(""),
+                            t["Slot"]
+                        ));
+                        t["ServiceName"] = s["Spec"]["Name"].clone();
+                        t["Labels"] = s["Spec"]["TaskTemplate"]["ContainerSpec"]["Labels"].clone();
+                        tasks.push(t);
+                    }
+                }
+                let listed = keep(
+                    tasks,
+                    &filters(req),
+                    &[
+                        ("service", |t, v| {
+                            t["ServiceID"] == *v || t["ServiceName"] == *v
+                        }),
+                        ("label", |t, v| has_label(&t["Labels"], v)),
+                        ("id", |t, v| {
+                            t["ID"].as_str().is_some_and(|i| i.starts_with(v))
+                        }),
+                        ("name", |t, v| {
+                            t["Name"].as_str().is_some_and(|n| n.starts_with(v))
+                        }),
+                        ("node", |t, v| t["NodeID"] == *v),
+                        ("desired-state", |t, v| t["DesiredState"] == *v),
+                        // What a client waiting for an update asks for:
+                        // tasks of the service's current specification.
+                        // Bringing a service up to date replaces every
+                        // task that is not, so those are all there are.
+                        ("_up-to-date", |_, _| true),
+                    ],
+                );
+                match listed {
+                    Ok(l) => ok(stream, 200, &Value::Array(l)),
+                    Err(e) => fail(stream, 400, &e),
+                }
+            }
+            ("GET", ["tasks", id]) => {
+                let found = self
+                    .services()
+                    .iter()
+                    .flat_map(|s| self.tasks_of(s))
+                    .find(|t| t["ID"].as_str().is_some_and(|i| i.starts_with(id)));
+                match found {
+                    Some(t) => ok(stream, 200, &t),
+                    None => fail(stream, 404, &format!("task {id} not found")),
+                }
+            }
+            // Nothing of either is kept here, and a stack asks before
+            // it removes what it made.
+            ("GET", ["secrets" | "configs"]) => ok(stream, 200, &json!([])),
+            (method, _) => fail(
+                stream,
+                501,
+                &format!(
+                    "{method} /{} is not implemented by rustainer's swarm",
+                    parts.join("/")
+                ),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pinned_image_is_known_by_its_tag() {
+        assert_eq!(task_image("alpine:3.21@sha256:abc"), "alpine:3.21");
+        assert_eq!(
+            task_image("reg.io:5000/a/b:1@sha256:abc"),
+            "reg.io:5000/a/b:1"
+        );
+        // No tag to fall back to: the digest is all there is.
+        assert_eq!(task_image("alpine@sha256:abc"), "alpine@sha256:abc");
+        assert_eq!(
+            task_image("reg.io:5000/a/b@sha256:abc"),
+            "reg.io:5000/a/b@sha256:abc"
+        );
+        assert_eq!(task_image("alpine:3.21"), "alpine:3.21");
+    }
+
+    #[test]
+    fn a_service_wants_as_many_tasks_as_it_says() {
+        assert_eq!(
+            replicas(&json!({ "Mode": { "Replicated": { "Replicas": 3 } } })),
+            3
+        );
+        assert_eq!(
+            replicas(&json!({ "Mode": { "Replicated": { "Replicas": 0 } } })),
+            0
+        );
+        assert_eq!(replicas(&json!({ "Mode": { "Global": {} } })), 1);
+        assert_eq!(replicas(&json!({})), 1);
+        let id = swarm_id();
+        assert_eq!(id.len(), 25);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        );
+    }
+}
