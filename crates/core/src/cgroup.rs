@@ -477,6 +477,20 @@ fn top_level() -> Option<PathBuf> {
     let root = Path::new(CGROUP_ROOT);
     let top = root.join("rustainer");
     std::fs::create_dir_all(&top).ok()?;
+    // Being there is not being ours. Root makes this directory the
+    // first time it runs a container with a limit, and it stays; an
+    // unprivileged user who comes after finds it, with every
+    // controller the root has, and cannot make a cgroup in it. Taken
+    // for theirs, it was chosen over the scope that had been delegated
+    // to them whenever that scope had fewer controllers, and every
+    // limit they asked for then failed as "no writable cgroup".
+    rustix::fs::accessat(
+        rustix::fs::CWD,
+        &top,
+        rustix::fs::Access::WRITE_OK,
+        rustix::fs::AtFlags::EACCESS,
+    )
+    .ok()?;
     // In a container the "root" is an ordinary cgroup and may not enable
     // a controller while it holds processes; on a host it is exempt.
     let _ = enter_own_leaf();
