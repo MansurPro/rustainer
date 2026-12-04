@@ -202,6 +202,11 @@ jobs:
       # saved there is loaded and run here.
       - name: Stage 28 success test (commit, save and load)
         run: sudo RUSTAINER_BIN="$PWD/target/release/rustainer" bash scripts/stage28-success-test.sh
+      # The docker CLI's swarm, service and stack commands, with this
+      # machine as the whole cluster. Root only: a task's network is a
+      # bridge.
+      - name: Stage 29 success test (swarm mode, for a swarm of one)
+        run: sudo RUSTAINER_BIN="$PWD/target/release/rustainer" bash scripts/stage29-success-test.sh
       # In a delegated scope, so the resource stage exercises real limits
       # rather than only the refusal path, and so it never touches the
       # runner's own cgroup.

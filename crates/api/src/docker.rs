@@ -44,6 +44,9 @@ use serde_json::{Value, json};
 
 use crate::{Server, http};
 
+#[path = "swarm.rs"]
+mod swarm;
+
 /// The API version spoken. Clients negotiate down to it.
 const API_VERSION: &str = "1.43";
 
@@ -524,6 +527,13 @@ impl Server {
             "commit",
             "grpc",
             "session",
+            "swarm",
+            "nodes",
+            "services",
+            "tasks",
+            "secrets",
+            "configs",
+            "distribution",
             "build",
             "events",
             "images",
@@ -540,6 +550,14 @@ impl Server {
         }
         Some(match (req.method.as_str(), parts.as_slice()) {
             ("GET" | "HEAD", ["_ping"]) => send(stream, 200, "text/plain", b"OK"),
+            (
+                _,
+                [
+                    "swarm" | "nodes" | "services" | "tasks" | "secrets" | "configs"
+                    | "distribution",
+                    ..,
+                ],
+            ) => self.swarm_route(stream, req, &parts),
             ("POST", ["build"]) => self.docker_build(stream, req),
             // BuildKit: what `docker build` speaks since it became
             // `docker buildx build`. Both are HTTP/2 from here on.
@@ -1078,7 +1096,7 @@ impl Server {
             "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()),
             "MemTotal": 0,
             "DockerRootDir": Store::default_root().display().to_string(),
-            "Swarm": { "LocalNodeState": "inactive" },
+            "Swarm": self.swarm_info(),
             "Warnings": ["This is rustainer answering the Docker API; not every call is implemented."],
         })
     }

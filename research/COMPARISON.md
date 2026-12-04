@@ -479,7 +479,15 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   userspace forwarder.** Docker programs DNAT; this publishes a port with a
   process that copies bytes, which costs a hop and cannot preserve the client
   address.
-- **Swarm, plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
+- **A swarm of more than one machine.** `docker swarm`, `service` and
+  `stack` work with this machine as the whole cluster (stage 29). There
+  is no `swarm join`, no overlay network between machines, no routing
+  mesh - a published port is held by a service's first replica - no
+  raft, and no secrets or configs through the swarm API. Nothing
+  watches the services between commands: a task that dies is restarted
+  by its own supervisor, and one that is removed by hand stays removed
+  until the service is next updated or scaled.
+- **Plugins, checkpoint/restore, Windows containers, cgroup v1 hosts.**
 - **Most of BuildKit.** `docker build` and `docker compose build` work
   as their CLIs now send them, in BuildKit's protocol - but what answers
   is this engine's builder behind the `dockerfile.v0` frontend, with a
