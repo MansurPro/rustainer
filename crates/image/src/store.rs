@@ -686,6 +686,91 @@ impl Store {
         credentials: Option<String>,
         mut progress: impl FnMut(&str),
     ) -> Result<String, Error> {
+        let to = Reference::parse(target).map_err(Error::Reference)?;
+        let mut client = Client::new().with_credentials(credentials).for_push();
+        Ok(self
+            .upload(source, &to, &mut client, false, &mut progress)?
+            .0)
+    }
+
+    /// The architectures a name has an image for in this store.
+    pub fn platforms_of(&self, reference: &str) -> Vec<String> {
+        let Ok(r) = Reference::parse(reference) else {
+            return Vec::new();
+        };
+        let key = r.store_key();
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(&self.root)
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let arch = match name.strip_prefix("tags") {
+                Some("") => Self::host_arch(),
+                Some(rest) => match rest.strip_prefix('-') {
+                    Some(a) => a.to_owned(),
+                    None => continue,
+                },
+                None => continue,
+            };
+            if e.path().join(&key).is_file() {
+                out.push(arch);
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// Upload a name's image for each of several architectures, and
+    /// then one index under the tag that says which is which: a
+    /// multi-platform image. Each member goes in by its digest, so the
+    /// tag names the index and nothing else.
+    pub fn push_platforms(
+        &self,
+        source: &str,
+        target: &str,
+        credentials: Option<String>,
+        arches: &[String],
+        mut progress: impl FnMut(&str),
+    ) -> Result<String, Error> {
+        let to = Reference::parse(target).map_err(Error::Reference)?;
+        let mut client = Client::new().with_credentials(credentials).for_push();
+        let mut members = Vec::new();
+        for arch in arches {
+            progress(&format!("linux/{arch}"));
+            let one = self.clone().platform(Some(arch));
+            let (digest, size, media) =
+                one.upload(source, &to, &mut client, true, &mut progress)?;
+            members.push(serde_json::json!({
+                "mediaType": media, "digest": digest, "size": size,
+                "platform": { "architecture": arch, "os": "linux" },
+            }));
+        }
+        let index = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": members,
+        });
+        progress("uploading the index");
+        Ok(client.push_manifest(
+            &to,
+            "application/vnd.oci.image.index.v1+json",
+            index.to_string().as_bytes(),
+        )?)
+    }
+
+    /// Upload one image's blobs and its manifest - under the target's
+    /// tag, or under the manifest's own digest. `(digest, size, media
+    /// type)` of the manifest.
+    fn upload(
+        &self,
+        source: &str,
+        to: &Reference,
+        client: &mut Client,
+        by_digest: bool,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<(String, u64, String), Error> {
         let local = Reference::parse(source).map_err(Error::Reference)?;
         let tag = self.tag_path(&local.store_key());
         let image_digest = std::fs::read_to_string(&tag)
@@ -706,9 +791,6 @@ impl Store {
                 source,
             })?;
 
-        let to = Reference::parse(target).map_err(Error::Reference)?;
-        let mut client = Client::new().with_credentials(credentials).for_push();
-
         for d in manifest
             .layers
             .iter()
@@ -722,7 +804,7 @@ impl Store {
                 digest: d.digest.clone(),
             })?;
             let short = &d.digest[..19.min(d.digest.len())];
-            if client.push_blob(&to, &d.digest, &bytes)? {
+            if client.push_blob(to, &d.digest, &bytes)? {
                 progress(&format!("uploaded {short} ({} bytes)", bytes.len()));
             } else {
                 progress(&format!("{short} is already there"));
@@ -735,8 +817,12 @@ impl Store {
             &manifest.media_type
         };
         progress("uploading the manifest");
-        let digest = client.push_manifest(&to, media, &manifest_bytes)?;
-        Ok(digest)
+        let name = match by_digest {
+            true => sha256_hex(&manifest_bytes),
+            false => to.tag.clone(),
+        };
+        let digest = client.push_manifest_as(to, &name, media, &manifest_bytes)?;
+        Ok((digest, manifest_bytes.len() as u64, media.to_owned()))
     }
 
     /// Pull if needed, then return what the runtime needs.

@@ -711,7 +711,21 @@ impl Client {
         media_type: &str,
         bytes: &[u8],
     ) -> Result<String, Error> {
-        let url = format!("{}/v2/{}/manifests/{}", r.base_url(), r.name, r.tag);
+        let tag = r.tag.clone();
+        self.push_manifest_as(r, &tag, media_type, bytes)
+    }
+
+    /// Upload a manifest under `name`: a tag, or the manifest's own
+    /// digest, which is how the members of a multi-platform image are
+    /// put in a repository without a tag each.
+    pub fn push_manifest_as(
+        &mut self,
+        r: &Reference,
+        name: &str,
+        media_type: &str,
+        bytes: &[u8],
+    ) -> Result<String, Error> {
+        let url = format!("{}/v2/{}/manifests/{name}", r.base_url(), r.name);
         for attempt in 0..2 {
             let mut req = self.agent.put(&url).header("Content-Type", media_type);
             if let Some(t) = &self.token {

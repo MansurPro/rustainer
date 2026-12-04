@@ -1148,9 +1148,15 @@ struct PushArgs {
     /// in your shell history.
     #[arg(long)]
     creds: Option<String>,
+
+    /// Push one platform's build only, e.g. `linux/amd64`. Without it,
+    /// a name that has images for several platforms is pushed as one
+    /// multi-platform image.
+    #[arg(long)]
+    platform: Option<String>,
 }
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 struct BuildArgs {
     /// Name for the built image, e.g. `-t myapp:1`. Needed unless
     /// `--check`.
@@ -5007,13 +5013,24 @@ fn cmd_push(paths: &Paths, args: PushArgs) -> Result<ExitCode> {
         .filter(|s| !s.is_empty())
         .or(args.creds);
     let store = Store::new(Store::default_root());
-    let digest = store
-        // Printed verbatim: the message already says whether anything
-        // was uploaded, and a wrapper that prefixes "pushing" onto
-        // "is already there" is a progress report that contradicts
-        // itself.
-        .push(&args.image, &target, creds, |what| println!("{what}"))
-        .with_context(|| format!("pushing {} to {target}", args.image))?;
+    // Every platform the name has here goes, as one image, unless one
+    // was asked for. A name that is only another platform's is pushed
+    // as that, rather than refused for not being this machine's.
+    let arches = match &args.platform {
+        Some(p) => vec![p.split('/').nth(1).unwrap_or(p).to_owned()],
+        None => store.platforms_of(&args.image),
+    };
+    // Printed verbatim: the message already says whether anything was
+    // uploaded, and a wrapper that prefixes "pushing" onto "is already
+    // there" is a progress report that contradicts itself.
+    let digest = match arches.as_slice() {
+        [] => store.push(&args.image, &target, creds, |what| println!("{what}")),
+        [one] => store
+            .platform(Some(one))
+            .push(&args.image, &target, creds, |what| println!("{what}")),
+        many => store.push_platforms(&args.image, &target, creds, many, |what| println!("{what}")),
+    }
+    .with_context(|| format!("pushing {} to {target}", args.image))?;
     rustainer_core::events::record(
         paths,
         "push",
@@ -5446,6 +5463,18 @@ fn cmd_build(paths: &Paths, args: BuildArgs) -> Result<ExitCode> {
     }
     if args.tag.is_empty() {
         bail!("build needs a name for the image: -t myapp:1");
+    }
+    // Several platforms are several builds, one after another, each
+    // kept as that platform's image of the one name. `push` then sends
+    // them as one.
+    if let Some(list) = args.platform.as_deref().filter(|p| p.contains(',')) {
+        for p in list.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            println!("building for {p}");
+            let mut one = args.clone();
+            one.platform = Some(p.to_owned());
+            let _ = cmd_build(paths, one)?;
+        }
+        return Ok(ExitCode::SUCCESS);
     }
     let started = std::time::Instant::now();
     let tag = args.tag.clone();

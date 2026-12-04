@@ -255,12 +255,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # what catches a client that uploads in the wrong order.
             try:
                 doc = json.loads(body)
-                needed = [doc["config"]["digest"]] + [l["digest"] for l in doc.get("layers", [])]
             except Exception:
                 return self.send_error(400, "unparseable manifest")
-            missing = [d for d in needed if d not in pushed_blobs and d not in blobs]
-            if missing:
-                return self.send_error(400, f"manifest references missing blobs: {missing[0]}")
+            if "manifests" in doc:
+                # An index: a multi-platform image. Members first, index
+                # last - the same rule one level up, and as strict.
+                try:
+                    members = [m["digest"] for m in doc["manifests"]]
+                except Exception:
+                    return self.send_error(400, "unparseable index")
+                absent = [m for m in members if (name, m) not in pushed_manifests]
+                if absent:
+                    return self.send_error(400, f"index references missing manifests: {absent[0]}")
+            else:
+                try:
+                    needed = [doc["config"]["digest"]] + [l["digest"] for l in doc.get("layers", [])]
+                except Exception:
+                    return self.send_error(400, "unparseable manifest")
+                missing = [d for d in needed if d not in pushed_blobs and d not in blobs]
+                if missing:
+                    return self.send_error(400, f"manifest references missing blobs: {missing[0]}")
             d = "sha256:" + hashlib.sha256(body).hexdigest()
             pushed_manifests[(name, ref)] = (body, d, self.headers.get("Content-Type", ""))
             pushed_manifests[(name, d)] = (body, d, self.headers.get("Content-Type", ""))

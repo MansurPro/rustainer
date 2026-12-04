@@ -1180,6 +1180,8 @@ registered (Docker Desktop's VM does):
 
     rustainer run --platform linux/amd64 alpine uname -m     # x86_64
     rustainer build --platform linux/amd64 -t app:1 .        # built for it
+    rustainer build --platform linux/amd64,linux/arm64 -t r/app:1 .
+    rustainer push r/app:1                                   # both, as one image
     rustainer images --platform linux/amd64                  # and kept apart
 
 A name is one image a platform, so the amd64 `alpine` sits beside this
