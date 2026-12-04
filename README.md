@@ -1,6 +1,6 @@
 # rustainer
 
-**A Docker alternative written from scratch in Rust.** One static binary of about 6 MiB,
+**A Docker alternative written from scratch in Rust.** One static binary of 6 to 7 MiB,
 no daemon, no runc, no containerd - its own namespaces, cgroups, overlayfs,
 networking, image builder and registry client. It pulls and runs the images
 you already have, builds your Dockerfiles, runs your Compose files, and the
