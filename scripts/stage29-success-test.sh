@@ -144,6 +144,20 @@ check "docker service scale adds a task" "$(S service ls --format '{{.Replicas}}
 check "which the published port reaches too" "$(answering 18)" "3"
 check "and leaves the ones that were running alone" \
     "$(S service ps web --format '{{.ID}}' 2>&1 | sort | tr '\n' ' ' | grep -c "$(echo "$BEFORE" | awk '{print $1}')")" "1"
+# Nobody asks for what follows: the server notices on its own.
+GONE=$("$B" ps 2>&1 | awk '/^web\.2\./ { print $1 }')
+"$B" rm --force "$GONE" >/dev/null 2>&1
+for _ in $(seq 20); do
+    NOW=$("$B" ps 2>&1 | awk '/^web\.2\./ { print $1 }')
+    [ -n "$NOW" ] && [ "$NOW" != "$GONE" ] && break
+    sleep 1
+done
+check "a task removed by hand is replaced without being asked" "$(S service ls --format '{{.Replicas}}' 2>&1)" "3/3"
+check "by a new task in the same slot" "$([ -n "$NOW" ] && [ "$NOW" != "$GONE" ] && echo new)" "new"
+pkill -f "mesh-proxy $HOSTPORT " 2>/dev/null
+for _ in $(seq 20); do pgrep -f "mesh-proxy $HOSTPORT " >/dev/null 2>&1 && break; sleep 1; done
+sleep 0.5
+check "a published port whose proxy died is published again" "$(answering 18)" "3"
 S service scale --detach web=1 >/dev/null 2>&1
 check "scaling down removes them" "$("$B" ps 2>&1 | grep -c '^web\.')" "1"
 check "and the port goes on answering, from the one that is left" "$(answering 6)" "1"

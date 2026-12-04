@@ -518,6 +518,12 @@ fn rfc3339(secs: u64) -> String {
 }
 
 impl Server {
+    /// What the Docker API keeps doing between requests: see
+    /// `swarm_watch`. Never returns.
+    pub(crate) fn docker_watch(&self) {
+        self.swarm_watch();
+    }
+
     /// Answer `req` if it is a Docker Engine API request; `None` if it
     /// is one of this server's own.
     pub(crate) fn docker(

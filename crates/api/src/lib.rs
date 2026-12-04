@@ -84,6 +84,8 @@ impl Server {
     /// Serve until killed. One thread per connection.
     pub fn serve(self, listener: TcpListener) -> std::io::Result<()> {
         let me = std::sync::Arc::new(self);
+        let watcher = std::sync::Arc::clone(&me);
+        std::thread::spawn(move || watcher.docker_watch());
         for conn in listener.incoming() {
             let Ok(stream) = conn else { continue };
             let me = std::sync::Arc::clone(&me);
