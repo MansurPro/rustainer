@@ -2762,7 +2762,11 @@ impl Server {
                 "Cmd": command,
                 "Env": note.as_ref().map(|n| n["Env"].clone()).unwrap_or(json!([])),
                 "Hostname": st.as_ref().and_then(|s| s.hostname.clone()).unwrap_or_default(),
-                "Tty": false,
+                // Whether it has a terminal and takes input: `docker start
+                // -ai` asks before it decides what to attach.
+                "Tty": note.as_ref().is_some_and(|n| n["Tty"] == true),
+                "OpenStdin": note.as_ref().is_some_and(|n| n["OpenStdin"] == true),
+                "StdinOnce": note.as_ref().is_some_and(|n| n["StdinOnce"] == true),
                 "Labels": labels_of(note.as_ref()),
             },
             "RestartCount": st.as_ref().map_or(0, |s| s.restarts),

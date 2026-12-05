@@ -686,6 +686,10 @@ D start looping >/dev/null 2>&1
 check "starting it then is not an error, and not a second copy" \
     "$? $(ps -eo args 2>/dev/null | grep -c '[s]upervise looping$')" "0 1"
 D rm -f looping >/dev/null 2>&1
+D create -i --name fedlater --network none "$IMG" cat >/dev/null 2>&1
+check "docker start -ai gives a created container its input" \
+    "$(echo typed-in | timeout -s KILL 30 "$DOCKER" start -ai fedlater 2>/dev/null)" "typed-in"
+D rm -f fedlater >/dev/null 2>&1
 D run --name timed --network none "$IMG" sh -c 'echo early; sleep 3; echo late' >/dev/null 2>&1
 contains "docker logs -t puts the time each line was written in front" \
     "$(D logs -t timed 2>&1 | head -1 | sed 's/^[0-9]\{4\}-[0-9-]*T[0-9:.]*Z /TIME /')" "TIME early"
