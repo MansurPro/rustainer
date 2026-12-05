@@ -1047,7 +1047,7 @@ impl Server {
             },
             ("GET", ["containers", id, "logs"]) => {
                 let follow = truthy(req.param("follow"));
-                self.docker_follow(stream, req, id, follow)
+                self.docker_follow(stream, req, id, follow, true)
             }
             ("GET", ["containers", id, "json"]) => match self.docker_inspect(id) {
                 Some(mut v) => {
@@ -2559,7 +2559,10 @@ impl Server {
         let tty = note["Tty"] == true;
         let stdin = truthy(req.param("stdin")) && note["OpenStdin"] == true;
         if self.paths.dir(id).exists() || !(tty || stdin) {
-            return self.docker_follow(stream, req, id, true);
+            // What it prints from now on. What it printed before - a
+            // container started again has a log already - is `logs`,
+            // or an attach that asks for it.
+            return self.docker_follow(stream, req, id, true, truthy(req.param("logs")));
         }
         let w = wires(tty)?;
         if tty {
@@ -2583,6 +2586,7 @@ impl Server {
         req: &http::Request,
         id: &str,
         follow: bool,
+        replay: bool,
     ) -> std::io::Result<()> {
         if !self.paths.dir(id).exists() && !self.note_path(id).exists() {
             return fail(stream, 404, &format!("No such container: {id}"));
@@ -2602,6 +2606,25 @@ impl Server {
             (2u8, self.paths.stderr_log(id)),
         ];
         let mut at = [0u64; 2];
+        if !replay {
+            for (i, (_, path)) in files.iter().enumerate() {
+                at[i] = std::fs::metadata(path).map_or(0, |m| m.len());
+            }
+        }
+        // Attached to one that has already exited: `start -a` attaches
+        // and then starts, so the exit on record is the last run's and
+        // not the end of this one. Waited for a while, not for ever -
+        // nothing says a start is coming.
+        let before = State::load(&self.paths, id)
+            .ok()
+            .filter(|st| !replay && st.observed_status() == Status::Exited)
+            // Which run: the second it started in, and as what process.
+            .map(|st| (st.started_at, st.init_pid));
+        let began = std::time::Instant::now();
+        let last_run = |st: &State| {
+            before == Some((st.started_at, st.init_pid))
+                && began.elapsed() < Duration::from_secs(30)
+        };
         // `--tail N`: start each stream N lines from its end.
         // ponytail: per stream, so `--tail 5` can show five lines of
         // each. The two logs carry no shared clock to interleave by.
@@ -2641,7 +2664,7 @@ impl Server {
             // output read second cannot miss the last lines.
             let done = !follow
                 || match State::load(&self.paths, id) {
-                    Ok(st) => st.observed_status() == Status::Exited,
+                    Ok(st) => st.observed_status() == Status::Exited && !last_run(&st),
                     // Not started yet (attach comes before start), or
                     // already removed.
                     Err(_) => !self.note_path(id).exists(),

@@ -692,6 +692,11 @@ check "docker ps -s says how much a container has written" \
     "$(D ps -s --filter name=writer --format '{{.Size}}' 2>&1 | grep -c '^300kB')" "1"
 check "and docker inspect -s the same in bytes" "$(D inspect -s -f '{{.SizeRw}}' writer 2>&1)" "300000"
 D rm -f writer >/dev/null 2>&1
+D run --name twice --network none "$IMG" echo said-once >/dev/null 2>&1
+check "docker start -a shows what the container prints now, not what it printed before" \
+    "$(timeout -s KILL 30 "$DOCKER" start -a twice 2>/dev/null | grep -c said-once)" "1"
+check "and docker logs still has both runs" "$(D logs twice 2>/dev/null | grep -c said-once)" "2"
+D rm -f twice >/dev/null 2>&1
 D create -i --name fedlater --network none "$IMG" cat >/dev/null 2>&1
 check "docker start -ai gives a created container its input" \
     "$(echo typed-in | timeout -s KILL 30 "$DOCKER" start -ai fedlater 2>/dev/null)" "typed-in"
