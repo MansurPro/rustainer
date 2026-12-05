@@ -418,6 +418,45 @@ fn docker_id(name: &str, note: Option<&Value>) -> String {
     format!("{hex:0<64}")
 }
 
+/// Every network a container is on, as Docker lists them: the first,
+/// and any it was added to - from its configuration once it has
+/// started, and from its note before.
+fn networks_of(cfg: Option<&Config>, note: Option<&Value>) -> Value {
+    let first = network_of(cfg, note);
+    let mut out = serde_json::Map::new();
+    let ip = cfg.and_then(|c| c.ip.clone()).unwrap_or_default();
+    let aliases = cfg.map(|c| c.aliases.clone()).unwrap_or_default();
+    out.insert(
+        first.clone(),
+        json!({ "NetworkID": first, "IPAddress": ip, "Aliases": aliases }),
+    );
+    match cfg {
+        Some(c) => {
+            for a in &c.extra_networks {
+                out.insert(
+                    a.network.name.clone(),
+                    json!({ "NetworkID": a.network.name, "IPAddress": a.ip, "Aliases": aliases }),
+                );
+            }
+        }
+        None => {
+            for e in note
+                .and_then(|n| n["ExtraNetworks"].as_array())
+                .into_iter()
+                .flatten()
+            {
+                if let Some(name) = e["Name"].as_str() {
+                    out.insert(
+                        name.to_owned(),
+                        json!({ "NetworkID": name, "IPAddress": "", "Aliases": e["Aliases"] }),
+                    );
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
 /// The labels of a note, or none.
 fn labels_of(note: Option<&Value>) -> Value {
     note.map(|n| n["Labels"].clone())
@@ -1077,6 +1116,43 @@ impl Server {
                     _ => fail(stream, 400, &err),
                 }
             }
+            ("POST", ["networks", net, verb @ ("connect" | "disconnect")]) => {
+                let want: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let asked = want["Container"].as_str().unwrap_or("");
+                let Some(name) = self.resolve(asked) else {
+                    return Some(fail(stream, 404, &format!("No such container: {asked}")));
+                };
+                if !self.docker_networks().iter().any(|n| n["Name"] == *net) {
+                    return Some(fail(stream, 404, &format!("network {net} not found")));
+                }
+                if self.paths.dir(&name).exists() {
+                    // Started once: the engine's own, which does it to
+                    // a running container and records it for a stopped one.
+                    let (code, _, err) = self.capture(&["network", verb, net, &name]);
+                    return Some(match code {
+                        0 => empty(stream, 200),
+                        _ => fail(stream, 403, &String::from_utf8_lossy(&err)),
+                    });
+                }
+                // Created and not started: it is a note, and so is this.
+                let Some(mut note) = self.read_note(&name) else {
+                    return Some(fail(stream, 404, &format!("No such container: {asked}")));
+                };
+                let mut extras: Vec<Value> = note["ExtraNetworks"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                extras.retain(|e| e["Name"] != *net);
+                if *verb == "connect" {
+                    extras
+                        .push(json!({ "Name": net, "Aliases": want["EndpointConfig"]["Aliases"] }));
+                }
+                note["ExtraNetworks"] = Value::Array(extras);
+                match std::fs::write(self.note_path(&name), note.to_string()) {
+                    Ok(()) => empty(stream, 200),
+                    Err(e) => Err(e),
+                }
+            }
             ("DELETE", ["networks", name]) => {
                 let (code, _, err) = self.capture(&["network", "rm", name]);
                 let err = String::from_utf8_lossy(&err);
@@ -1309,7 +1385,6 @@ impl Server {
             }
             let cfg = Config::load(&self.paths, id).ok();
             let note = self.read_note(id);
-            let network = network_of(cfg.as_ref(), note.as_ref());
             let paused = running
                 && st
                     .init_pid
@@ -1343,7 +1418,7 @@ impl Server {
                 })).collect::<Vec<_>>()).unwrap_or_default(),
                 "Labels": labels_of(note.as_ref()),
                 "Mounts": mounts_of(note.as_ref()),
-                "NetworkSettings": { "Networks": { network.as_str(): { "NetworkID": network } } },
+                "NetworkSettings": { "Networks": networks_of(cfg.as_ref(), note.as_ref()) },
             }));
         }
         if all {
@@ -1355,7 +1430,7 @@ impl Server {
                     "State": "created", "Status": "Created", "Ports": [],
                     "Labels": labels_of(Some(&note)),
                     "Mounts": mounts_of(Some(&note)),
-                    "NetworkSettings": { "Networks": {} },
+                    "NetworkSettings": { "Networks": networks_of(None, Some(&note)) },
                 }));
             }
         }
@@ -1623,8 +1698,39 @@ impl Server {
                 }
             }
         }
+        // Networks besides the first: the ones it was connected to
+        // after it was created, and - from a client that names them
+        // all at once - every one in the create that is not the first.
+        let first = host["NetworkMode"].as_str().unwrap_or("");
+        let mut extras: Vec<&str> = Vec::new();
+        for e in spec["ExtraNetworks"].as_array().into_iter().flatten() {
+            if let Some(name) = e["Name"].as_str().filter(|n| is_name(n)) {
+                extras.push(name);
+            }
+            for a in e["Aliases"].as_array().into_iter().flatten() {
+                if let Some(a) = a.as_str().filter(|a| *a != id && is_name(a))
+                    && !aliases.contains(&a)
+                {
+                    aliases.push(a);
+                }
+            }
+        }
+        if !matches!(first, "" | "default" | "bridge" | "host" | "none") {
+            for name in spec["NetworkingConfig"]["EndpointsConfig"]
+                .as_object()
+                .into_iter()
+                .flat_map(|o| o.keys())
+            {
+                if name != first && is_name(name) && !extras.contains(&name.as_str()) {
+                    extras.push(name);
+                }
+            }
+        }
         for a in aliases {
             flag("--network-alias", a.to_owned());
+        }
+        for name in extras {
+            flag("--extra-network", name.to_owned());
         }
         for b in strs(&host["Binds"]) {
             flag("-v", b);
@@ -2100,8 +2206,6 @@ impl Server {
             .as_ref()
             .and_then(|n| n["Image"].as_str())
             .unwrap_or("");
-        let network = network_of(cfg.as_ref(), note.as_ref());
-        let aliases = cfg.as_ref().map(|c| c.aliases.clone()).unwrap_or_default();
         Some(json!({
             "Id": docker_id(id, note.as_ref()),
             "Name": format!("/{id}"),
@@ -2136,9 +2240,7 @@ impl Server {
             "NetworkSettings": {
                 "IPAddress": ip,
                 "Ports": {},
-                "Networks": {
-                    network.as_str(): { "NetworkID": network, "IPAddress": ip, "Aliases": aliases },
-                },
+                "Networks": networks_of(cfg.as_ref(), note.as_ref()),
             },
             "Mounts": mounts_of(note.as_ref()),
         }))

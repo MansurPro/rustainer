@@ -211,6 +211,49 @@ fi
 "$B" network rm data >/dev/null 2>&1
 
 echo
+echo "8b. A container on more than one network"
+"$B" network create front >/dev/null 2>&1; "$B" network create back >/dev/null 2>&1
+serve='while true; do echo "from-$0" | nc -l -p 80; done'
+"$B" run -d --name both --network front --extra-network back "$IMG" sh -c "$serve" both >/dev/null 2>&1
+"$B" run -d --name inner --network back "$IMG" sh -c "$serve" inner >/dev/null 2>&1
+"$B" run -d --name outer --network front "$IMG" sleep 300 >/dev/null 2>&1
+sleep 0.5
+ask() { timeout 30 "$B" exec "$1" sh -c "nc -w 3 $2 80 </dev/null" 2>/dev/null | head -1; }
+again() { for _ in 1 2 3 4 5; do R=$(ask "$1" "$2"); [ -n "$R" ] && break; sleep 0.5; done; echo "$R"; }
+check "it has an interface on each" \
+    "$(timeout 30 "$B" exec both sh -c 'ls /sys/class/net | grep -c "^eth"' 2>&1)" "2"
+check "and one default route, by the first" \
+    "$(timeout 30 "$B" exec both sh -c 'ip route | grep -c "^default.*eth0"' 2>&1)" "1"
+check "it reaches a container on its second network, by name" "$(again both inner)" "from-inner"
+check "and is reached from there" "$(again inner both)" "from-both"
+check "and from its first" "$(again outer both)" "from-both"
+check "two containers with no network in common do not know each other" \
+    "$(timeout 30 "$B" exec outer sh -c 'grep -c "[[:space:]]inner$" /etc/hosts' 2>&1)" "0"
+check "nor reach each other" "$(ask outer inner)" ""
+"$B" network connect back outer >/dev/null 2>&1
+check "network connect puts a running container on another network" "$(again outer inner)" "from-inner"
+refuses "connecting it twice is refused" "already on" "$B" network connect back outer
+"$B" network disconnect back outer >/dev/null 2>&1
+check "network disconnect takes it off again" \
+    "$(timeout 30 "$B" exec outer sh -c 'ls /sys/class/net | grep -c "^eth"' 2>&1)" "1"
+check "and the name goes with it" \
+    "$(timeout 30 "$B" exec outer sh -c 'grep -c "[[:space:]]inner$" /etc/hosts' 2>&1)" "0"
+refuses "the network it was started on cannot be taken away" "cannot be taken away" \
+    "$B" network disconnect front outer
+refuses "a network a container was added to cannot be removed under it" "still on" "$B" network rm back
+"$B" stop -t 1 both >/dev/null 2>&1; "$B" start both >/dev/null 2>&1
+sleep 0.5
+check "started again, it is on both networks as before" "$(again inner both)" "from-both"
+"$B" stop -t 1 outer >/dev/null 2>&1
+"$B" network connect back outer >/dev/null 2>&1
+"$B" start outer >/dev/null 2>&1
+sleep 0.5
+check "a stopped container connected to a network is on it when it starts" "$(again outer inner)" "from-inner"
+for c in both inner outer; do "$B" rm --force "$c" >/dev/null 2>&1; done
+"$B" network rm front >/dev/null 2>&1; "$B" network rm back >/dev/null 2>&1
+check "nothing of their interfaces is left on the host" "$(ls /sys/class/net | grep -c '^rtv')" "0"
+
+echo
 echo "9. It is all in the event log"
 EV=$("$B" events --since 900 --limit 500)
 contains "creating a network" "$EV" "network-create"

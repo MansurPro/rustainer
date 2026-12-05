@@ -470,6 +470,13 @@ struct RunArgs {
     #[arg(long = "network-alias", value_name = "NAME")]
     network_alias: Vec<String>,
 
+    /// One more network to be on, besides `--network`: an interface
+    /// and an address on it, and the names of whoever else is there.
+    /// Repeatable. `network connect` does the same to a container that
+    /// already exists.
+    #[arg(long = "extra-network", value_name = "NAME")]
+    extra_network: Vec<String>,
+
     /// Use this address instead of allocating one. Only with
     /// `--network bridge`; the caller is responsible for it being free.
     #[arg(long)]
@@ -727,6 +734,7 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
                 paths,
                 RunArgs {
                     network_alias: Vec::new(),
+                    extra_network: Vec::new(),
                     detach: true,
                     name: Some(id.clone()),
                     network: "bridge".into(),
@@ -805,6 +813,7 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
                 paths,
                 RunArgs {
                     network_alias: Vec::new(),
+                    extra_network: Vec::new(),
                     detach: true,
                     privileged: true,
                     name: Some(KUBE.into()),
@@ -1320,6 +1329,10 @@ enum NetworkCmd {
     Ls,
     /// Remove a network. Refused while containers are on it.
     Rm { name: String },
+    /// Put a container on one more network, running or not.
+    Connect { network: String, container: String },
+    /// Take a container off a network it was added to.
+    Disconnect { network: String, container: String },
 }
 
 #[derive(Subcommand)]
@@ -2206,6 +2219,20 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         volumes,
         stack: args.stack_name.clone(),
         service: args.service_name.clone(),
+        extra_networks: {
+            if !args.extra_network.is_empty() && !bridge {
+                bail!(
+                    "--extra-network adds a network to one the container is already on; \
+                     with --network {} there is none",
+                    args.network
+                );
+            }
+            let mut extras = Vec::new();
+            for name in &args.extra_network {
+                extras.push(attached_to(paths, name, extras.len() as u32 + 1)?);
+            }
+            extras
+        },
         aliases: {
             // A name others will look up, so only what a hosts file can
             // hold on one line.
@@ -3106,6 +3133,81 @@ fn cmd_network(paths: &Paths, cmd: NetworkCmd) -> Result<ExitCode> {
                 );
             }
         }
+        NetworkCmd::Connect { network, container } => {
+            let lock = rustainer_core::state::Lock::acquire(&paths.lock_file(&container))
+                .with_context(|| format!("no such container: {container}"))?;
+            let mut cfg = Config::load(paths, &container)
+                .with_context(|| format!("no such container: {container}"))?;
+            if !cfg.bridge {
+                bail!(
+                    "{container} has no network of its own to add another to (it was started with --network none or host)"
+                );
+            }
+            let first = cfg.network.as_ref().map_or("bridge", |n| n.name.as_str());
+            if first == network || cfg.extra_networks.iter().any(|a| a.network.name == network) {
+                bail!("{container} is already on {network}");
+            }
+            let index = cfg
+                .extra_networks
+                .iter()
+                .map(|a| a.index)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let attached = attached_to(paths, &network, index)?;
+            // A running container is put on it now; one that is not,
+            // when it next starts.
+            let running = State::load(paths, &container)
+                .ok()
+                .filter(|s| s.observed_status() == Status::Running)
+                .and_then(|s| s.init_pid);
+            if let Some(pid) = running {
+                supervise::attach(pid, &attached)
+                    .with_context(|| format!("connecting {container} to {network}"))?;
+            }
+            cfg.extra_networks.push(attached);
+            cfg.store(paths)?;
+            drop(lock);
+            supervise::refresh_network_hosts(paths, &network);
+            println!("{container}");
+        }
+        NetworkCmd::Disconnect { network, container } => {
+            let lock = rustainer_core::state::Lock::acquire(&paths.lock_file(&container))
+                .with_context(|| format!("no such container: {container}"))?;
+            let mut cfg = Config::load(paths, &container)
+                .with_context(|| format!("no such container: {container}"))?;
+            let Some(at) = cfg
+                .extra_networks
+                .iter()
+                .position(|a| a.network.name == network)
+            else {
+                let first = cfg.network.as_ref().map_or("bridge", |n| n.name.as_str());
+                if first == network && cfg.bridge {
+                    bail!(
+                        "{network} is the network {container} was started on, which its default \
+                         route leaves by; it cannot be taken away"
+                    );
+                }
+                bail!("{container} is not on {network}");
+            };
+            let gone = cfg.extra_networks.remove(at);
+            let running = State::load(paths, &container)
+                .ok()
+                .filter(|s| s.observed_status() == Status::Running)
+                .and_then(|s| s.init_pid);
+            // The host end goes, and the container's end with it.
+            if let Some(pid) = running
+                && let Ok(nl) = rustainer_core::net::Netlink::open()
+            {
+                let _ = nl.request(&rustainer_core::net::delete_link(
+                    &supervise::extra_host_if(pid, gone.index),
+                ));
+            }
+            cfg.store(paths)?;
+            drop(lock);
+            supervise::refresh_network_hosts(paths, &network);
+            println!("{container}");
+        }
         NetworkCmd::Rm { name } => {
             if name.contains('/') || name.contains("..") {
                 bail!("{name:?} is not a network name");
@@ -3165,6 +3267,23 @@ fn parse_subnet(cidr: &str) -> Result<(std::net::Ipv4Addr, u8)> {
 /// list: a list would be a second thing to keep correct, and a container
 /// that died without updating it would leave the network permanently
 /// un-removable.
+/// A place on a network for a container that is to be on it besides
+/// its first: the network as it is now, and an address of its own.
+fn attached_to(paths: &Paths, network: &str, index: u32) -> Result<supervise::Attached> {
+    let def = match network {
+        "bridge" => rustainer_core::net::Network::default(),
+        "none" | "host" => bail!("{network} is not a network a container can be added to"),
+        other => load_network(other)?,
+    };
+    let lease = rustainer_core::net::allocate_in(&paths_root(paths), &def)
+        .with_context(|| format!("allocating an address on {network}"))?;
+    Ok(supervise::Attached {
+        network: def,
+        ip: lease.ip.to_string(),
+        index,
+    })
+}
+
 fn containers_on(paths: &Paths, network: &str) -> Vec<String> {
     let mut out = Vec::new();
     for id in paths.list().unwrap_or_default() {
@@ -3176,7 +3295,8 @@ fn containers_on(paths: &Paths, network: &str) -> Vec<String> {
             .as_ref()
             .map(|n| n.name.clone())
             .unwrap_or_else(|| "bridge".into());
-        if name != network || !cfg.bridge {
+        let also = cfg.extra_networks.iter().any(|a| a.network.name == network);
+        if (name != network && !also) || !cfg.bridge {
             continue;
         }
         if State::load(paths, &id)
@@ -4012,6 +4132,7 @@ fn stack_run(paths: &Paths, st: &stack::Stack, args: &StackRunArgs) -> Result<Ex
     }
     let run = RunArgs {
         network_alias: Vec::new(),
+        extra_network: Vec::new(),
         name: Some(id.clone()),
         detach: false,
         network: shared_with(st, svc.network.as_ref()).unwrap_or_else(|| "bridge".into()),
@@ -4264,6 +4385,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
             command.extend(svc.command.iter().map(OsString::from));
             let args = RunArgs {
                 network_alias: Vec::new(),
+                extra_network: Vec::new(),
                 rootfs: None,
                 pull: false,
                 detach: true,
@@ -6511,6 +6633,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 // entitled to more than a container is.
                 let run = RunArgs {
                     network_alias: Vec::new(),
+                    extra_network: Vec::new(),
                     name: Some(step_id.clone()),
                     layer: built.layers.clone(),
                     network: network.clone(),

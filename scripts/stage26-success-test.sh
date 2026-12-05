@@ -214,6 +214,43 @@ else
 fi
 
 echo
+echo "4b. A service on two networks"
+# The pattern Compose files are written in: a front network, a back
+# one, and a service in the middle that is on both.
+mkdir -p "$SCRATCH/tiers"
+cat > "$SCRATCH/tiers/compose.yaml" <<EOF
+services:
+  proxy:
+    image: $IMG
+    command: sleep 300
+    networks: [front]
+  app:
+    image: $IMG
+    command: sh -c "while true; do echo from-app | nc -l -p 80; done"
+    networks: [front, back]
+  store:
+    image: $IMG
+    command: sh -c "while true; do echo from-store | nc -l -p 80; done"
+    networks: [back]
+networks:
+  front:
+  back:
+EOF
+TIERS() { (cd "$SCRATCH/tiers" && timeout -s KILL 120 "$DOCKER" compose "$@"); }
+TIERS up -d >/dev/null 2>&1
+check "docker compose up brings up a service on two networks" \
+    "$(TIERS ps --format '{{.Service}} {{.State}}' 2>&1 | sort | tr '\n' ' ')" "app running proxy running store running "
+reach() { for _ in 1 2 3 4 5; do R=$(TIERS exec -T "$1" sh -c "nc -w 3 $2 80 </dev/null" 2>/dev/null | head -1); [ -n "$R" ] && break; sleep 0.5; done; echo "$R"; }
+check "it is reached from the front" "$(reach proxy app)" "from-app"
+check "and reaches the back" "$(reach app store)" "from-store"
+check "the front cannot name the back" \
+    "$(TIERS exec -T proxy sh -c 'grep -c "[[:space:]]store$" /etc/hosts' 2>&1)" "0"
+AGAIN=$(cd "$SCRATCH/tiers" && timeout -s KILL 120 "$DOCKER" compose up -d 2>&1 | tr -s ' ')
+check "up again recreates nothing: each network it is on is seen" "$(echo "$AGAIN" | grep -c Recreate)" "0"
+TIERS down -t 1 >/dev/null 2>&1
+check "docker compose down removes both networks" "$(D network ls --format '{{.Name}}' 2>&1 | grep -c tiers_)" "0"
+
+echo
 echo "5. Down"
 COMPOSE stop -t 1 >/dev/null 2>&1
 check "docker compose stop stops everything" "$(COMPOSE ps -q 2>&1 | wc -l | tr -d ' ')" "0"

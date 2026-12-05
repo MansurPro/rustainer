@@ -550,7 +550,32 @@ fi
 D rm -f limited >/dev/null 2>&1
 
 echo
-echo "15. What is not there says so"
+echo "15. A container on a second network"
+if "$B" run --rm "$IMG" true >/dev/null 2>&1; then
+    D network create netone >/dev/null 2>&1; D network create nettwo >/dev/null 2>&1
+    D run -d --name twonets --network netone "$IMG" sleep 300 >/dev/null 2>&1
+    D network connect nettwo twonets >/dev/null 2>&1
+    check "docker network connect adds an interface to a running container" \
+        "$(D exec twonets sh -c 'ls /sys/class/net | grep -c "^eth"' 2>&1)" "2"
+    check "docker inspect lists both networks" \
+        "$(D inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' twonets 2>&1)" "netone nettwo "
+    D network disconnect nettwo twonets >/dev/null 2>&1
+    check "docker network disconnect takes it away" \
+        "$(D exec twonets sh -c 'ls /sys/class/net | grep -c "^eth"' 2>&1)" "1"
+    D create --name later2 --network netone "$IMG" sleep 300 >/dev/null 2>&1
+    D network connect nettwo later2 >/dev/null 2>&1
+    D start later2 >/dev/null 2>&1
+    check "connected before it was started, it starts on both" \
+        "$(D exec later2 sh -c 'ls /sys/class/net | grep -c "^eth"' 2>&1)" "2"
+    contains "a network that is not there is Docker's own error" "$(D network connect nosuchnet twonets 2>&1)" "not found"
+    D rm -f twonets later2 >/dev/null 2>&1
+    D network rm netone nettwo >/dev/null 2>&1
+else
+    skip "docker network connect: no bridge network for this user"
+fi
+
+echo
+echo "16. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D plugin ls 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \

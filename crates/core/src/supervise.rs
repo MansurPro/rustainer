@@ -283,6 +283,11 @@ pub struct Config {
     /// story.
     #[serde(default)]
     pub peers: Vec<(String, String)>,
+    /// Networks it is on besides its first: an interface and an address
+    /// on each, and the names of whoever else is there. The first is
+    /// still the one its default route leaves by.
+    #[serde(default)]
+    pub extra_networks: Vec<Attached>,
     /// Other names its network knows it by (`--network-alias`): written
     /// into every peer's `/etc/hosts` beside its id. Two containers with
     /// one alias are two lines, and a resolver takes the first.
@@ -314,6 +319,17 @@ fn usable_nameservers(resolv_conf: &str) -> Vec<String> {
 fn loopback_stubs_are_not_usable_nameservers() {
     let got = usable_nameservers("# x\nnameserver 127.0.0.53\nnameserver 10.0.2.3\nsearch .\n");
     assert_eq!(got, ["10.0.2.3"]);
+}
+
+/// One more network a container is on.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Attached {
+    pub network: net::Network,
+    pub ip: String,
+    /// Which of its interfaces this is: 1 for `eth1`, and so on. Kept,
+    /// not counted, so that taking one network away does not rename
+    /// the interfaces of the others.
+    pub index: u32,
 }
 
 impl Config {
@@ -909,9 +925,16 @@ pub fn supervise(paths: &Paths, id: &str) -> Result<Exit, Error> {
         // The host side of the network, before the child is let go. The
         // container's interface has to exist before the container tries to
         // configure it, and the go-ahead is what guarantees the ordering.
-        if config.bridge
-            && let Err(e) = plumb_network(spawned.pid, &network)
-        {
+        let plumbed = match config.bridge {
+            false => Ok(()),
+            true => plumb_network(spawned.pid, &network).and_then(|()| {
+                config
+                    .extra_networks
+                    .iter()
+                    .try_for_each(|a| attach(spawned.pid, a))
+            }),
+        };
+        if let Err(e) = plumbed {
             let _ = sys::kill_process(
                 rustix::process::Pid::from_raw(spawned.pid).unwrap(),
                 sys::Signal::KILL,
@@ -1469,6 +1492,49 @@ fn known_bridges() -> Vec<String> {
 }
 
 fn plumb(pid: i32, n: &net::Network) -> Result<(), Error> {
+    // Named by pid: short enough for IFNAMSIZ and unique while the
+    // container lives, which is exactly as long as the interface does.
+    plumb_as(pid, n, &format!("rtv{pid}"), "eth0")
+}
+
+/// The host end of a container's interface on its `index`th extra
+/// network.
+pub fn extra_host_if(pid: i32, index: u32) -> String {
+    format!("rtv{pid}x{index}")
+}
+
+/// Put a container on one more network: a second veth pair, its peer
+/// in the container as `eth<index>`, with an address there and no
+/// route of its own - what is on that network is on-link, and
+/// everything else still leaves by the first.
+///
+/// The container's own interface is configured from out here, by a
+/// netlink socket opened inside its network namespace: this process
+/// steps in, opens the socket, and steps back. That works on a
+/// container that is already running, which is what `network connect`
+/// needs, and leaves the child's own start-up alone.
+pub fn attach(pid: i32, a: &Attached) -> Result<(), Error> {
+    let peer = format!("eth{}", a.index);
+    plumb_as(pid, &a.network, &extra_host_if(pid, a.index), &peer)?;
+    let ip: std::net::Ipv4Addr = a.ip.parse().map_err(|_| sys::Error::INVAL)?;
+    let path = |p: String| std::ffi::CString::new(p).map_err(|_| sys::Error::INVAL);
+    let own = sys::open_namespace(&path("/proc/self/ns/net".into())?)?;
+    let theirs = sys::open_namespace(&path(format!("/proc/{pid}/ns/net"))?)?;
+    sys::setns(&theirs, libc::CLONE_NEWNET)?;
+    let configured = (|| -> Result<(), sys::Error> {
+        let nl = net::Netlink::open()?;
+        let index = net::index_of(&path(peer.clone())?).ok_or(sys::Error::NODEV)?;
+        nl.request(&net::link_up(&peer))?;
+        nl.request(&net::add_address(index, ip, a.network.prefix))
+    })();
+    // Back out before anything else is said: a supervisor left in its
+    // container's namespace would publish ports and write firewall
+    // rules in there, and nothing would say so.
+    sys::setns(&own, libc::CLONE_NEWNET)?;
+    Ok(configured?)
+}
+
+fn plumb_as(pid: i32, n: &net::Network, host_if: &str, peer: &str) -> Result<(), Error> {
     let nl = net::Netlink::open()?;
 
     // The bridge, once. `EEXIST` is the normal case after the first
@@ -1490,12 +1556,9 @@ fn plumb(pid: i32, n: &net::Network) -> Result<(), Error> {
     // The container's namespace, as a descriptor. The peer goes straight
     // into it, so its interface never appears on the host even briefly.
     let ns = std::fs::File::open(format!("/proc/{pid}/ns/net")).map(std::os::fd::OwnedFd::from)?;
-    // Named by pid: short enough for IFNAMSIZ and unique while the
-    // container lives, which is exactly as long as the interface does.
-    let host_if = format!("rtv{pid}");
-    nl.request(&net::create_veth(&host_if, "eth0", &ns))?;
-    nl.request(&net::set_master(&host_if, bridge_idx))?;
-    nl.request(&net::link_up(&host_if))?;
+    nl.request(&net::create_veth(host_if, peer, &ns))?;
+    nl.request(&net::set_master(host_if, bridge_idx))?;
+    nl.request(&net::link_up(host_if))?;
 
     // Checked here rather than first, because of which refusal is useful.
     // Forwarding being off is something the operator can fix in one
@@ -1572,8 +1635,17 @@ fn plumb(pid: i32, n: &net::Network) -> Result<(), Error> {
 /// name, and a process that cached a lookup before a peer appeared keeps
 /// its answer. In exchange, `cat /etc/hosts` is the whole debugging
 /// story.
-pub fn refresh_network_hosts(paths: &Paths, network: &str) {
-    let mut members: Vec<(String, Vec<String>, String)> = Vec::new();
+pub fn refresh_network_hosts(paths: &Paths, _network: &str) {
+    // Every running container on a bridge: the networks it is on, with
+    // its address on each, and every name it answers to. A container
+    // may be on several, so one network's change is looked at as part
+    // of the whole rather than by itself.
+    struct Member {
+        id: String,
+        on: Vec<(String, String)>,
+        names: Vec<String>,
+    }
+    let mut members: Vec<Member> = Vec::new();
     for id in paths.list().unwrap_or_default() {
         let Ok(cfg) = Config::load(paths, &id) else {
             continue;
@@ -1581,66 +1653,72 @@ pub fn refresh_network_hosts(paths: &Paths, network: &str) {
         if !cfg.bridge {
             continue;
         }
-        let name = cfg
-            .network
-            .as_ref()
-            .map(|n| n.name.as_str())
-            .unwrap_or("bridge");
-        if name != network {
-            continue;
-        }
         let running = State::load(paths, &id)
             .map(|s| matches!(s.observed_status(), Status::Running | Status::Created))
             .unwrap_or(false);
-        if !running {
+        let Some(ip) = cfg.ip.clone().filter(|_| running) else {
             continue;
-        }
-        if let Some(ip) = &cfg.ip {
-            // Every name it answers to: the container id, which is what
-            // `ps` shows; the hostname, which is what a config file
-            // inside the container is likely to name; and its aliases.
-            let mut names = vec![id.clone()];
-            for n in std::iter::once(&cfg.hostname).chain(&cfg.aliases) {
-                if !names.contains(n) {
-                    names.push(n.clone());
-                }
+        };
+        let first = cfg
+            .network
+            .as_ref()
+            .map_or_else(|| "bridge".to_owned(), |n| n.name.clone());
+        let mut on = vec![(first, ip)];
+        on.extend(
+            cfg.extra_networks
+                .iter()
+                .map(|a| (a.network.name.clone(), a.ip.clone())),
+        );
+        // The container id, which is what `ps` shows; the hostname,
+        // which is what a config file inside the container is likely
+        // to name; and its aliases.
+        let mut names = vec![id.clone()];
+        for n in std::iter::once(&cfg.hostname).chain(&cfg.aliases) {
+            if !names.contains(n) {
+                names.push(n.clone());
             }
-            members.push((id.clone(), names, ip.clone()));
         }
+        members.push(Member { id, on, names });
     }
-
     // In one order for everybody, so that "starting after myself" below
     // means a different first peer for each container.
-    members.sort();
-    for (at, (id, own_names, _)) in members.iter().enumerate() {
-        let Ok(cfg) = Config::load(paths, id) else {
+    members.sort_by(|a, b| a.id.cmp(&b.id));
+
+    for (at, me) in members.iter().enumerate() {
+        let Ok(cfg) = Config::load(paths, &me.id) else {
             continue;
         };
         let mut body =
             String::from("127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n");
-        if let Some(ip) = &cfg.ip {
-            body.push_str(&format!("{ip}\t{}\n", cfg.hostname));
-            // Its own other names too: a replica asking for its
-            // service finds itself, rather than only its siblings.
-            for name in own_names.iter().filter(|n| **n != cfg.hostname) {
-                body.push_str(&format!("{ip}\t{name}\n"));
-            }
+        // Itself, by every name, at its first address.
+        for name in
+            std::iter::once(&cfg.hostname).chain(me.names.iter().filter(|n| **n != cfg.hostname))
+        {
+            body.push_str(&format!("{}\t{name}\n", me.on[0].1));
         }
         // Each container lists its peers starting from the one after
         // itself. Where several share a name - the replicas of a
         // service - a resolver takes the first line it finds, and this
         // way the clients do not all find the same one. It spreads
         // them; it does not rotate, which a hosts file cannot do.
-        for (_, names, peer_ip) in members.iter().cycle().skip(at + 1).take(members.len() - 1) {
-            for name in names {
-                body.push_str(&format!("{peer_ip}\t{name}\n"));
+        for peer in members.iter().cycle().skip(at + 1).take(members.len() - 1) {
+            // Reached at its address on the first network the two
+            // share. With none in common it is not a peer at all.
+            let shared = me
+                .on
+                .iter()
+                .find_map(|(net, _)| peer.on.iter().find(|(n, _)| n == net).map(|(_, ip)| ip));
+            if let Some(ip) = shared {
+                for name in &peer.names {
+                    body.push_str(&format!("{ip}\t{name}\n"));
+                }
             }
         }
         // A stack's own peer list still applies, and is kept.
         for (name, ip) in &cfg.peers {
             body.push_str(&format!("{ip}\t{name}\n"));
         }
-        let _ = overwrite_in_place(&paths.dir(id).join("hosts"), body);
+        let _ = overwrite_in_place(&paths.dir(&me.id).join("hosts"), body);
     }
 }
 
@@ -1832,6 +1910,7 @@ mod tests {
             volumes: Vec::new(),
             peers: Vec::new(),
             aliases: Vec::new(),
+            extra_networks: Vec::new(),
             stack: None,
             service: None,
             rootfs: None,
