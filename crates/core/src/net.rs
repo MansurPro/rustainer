@@ -392,26 +392,67 @@ pub fn allocate(state_root: &Path) -> std::io::Result<Lease> {
 /// One counter file per network, named after the bridge rather than the
 /// network, because the bridge name is the thing that cannot collide.
 pub fn allocate_in(state_root: &Path, n: &Network) -> std::io::Result<Lease> {
+    // One at a time. The counter is read and written back, and two
+    // containers started together - which is how Compose starts them -
+    // both read the same number and were given the same address.
+    let _lock = crate::state::Lock::acquire(&state_root.join(format!("ipam-{}.lock", n.bridge)))?;
     let path = state_root.join(format!("ipam-{}", n.bridge));
-    let next: u32 = std::fs::read_to_string(&path)
+    let mut next: u32 = std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or_else(|| n.first_host());
     // Wrap well before the broadcast address, whatever the prefix.
     let limit: u32 = if n.prefix >= 24 { 250 } else { 65_000 };
-    let next = if next >= limit { n.first_host() } else { next };
-    std::fs::write(&path, (next + 1).to_string())?;
     let o = n.gateway.octets();
-    let ip = if n.prefix >= 24 {
-        Ipv4Addr::new(o[0], o[1], o[2], next as u8)
-    } else {
-        Ipv4Addr::new(o[0], o[1], (next / 256) as u8, (next % 256) as u8)
-    };
-    Ok(Lease {
-        ip,
-        prefix: n.prefix,
-        gateway: n.gateway,
-    })
+    // Coming round again, an address a container still has is passed
+    // over: the counter knows what it handed out, not what came back.
+    let taken = addresses_in_use(state_root);
+    for _ in 0..limit {
+        if next >= limit {
+            next = n.first_host();
+        }
+        let ip = if n.prefix >= 24 {
+            Ipv4Addr::new(o[0], o[1], o[2], next as u8)
+        } else {
+            Ipv4Addr::new(o[0], o[1], (next / 256) as u8, (next % 256) as u8)
+        };
+        next += 1;
+        if ip == n.gateway || taken.contains(&ip.to_string()) {
+            continue;
+        }
+        std::fs::write(&path, next.to_string())?;
+        return Ok(Lease {
+            ip,
+            prefix: n.prefix,
+            gateway: n.gateway,
+        });
+    }
+    Err(std::io::Error::other(format!(
+        "every address on {} is in use",
+        n.name
+    )))
+}
+
+/// The addresses containers here have, running or not: a stopped one
+/// is started again at the address it had.
+fn addresses_in_use(state_root: &Path) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let dirs = std::fs::read_dir(state_root.join("containers"));
+    for dir in dirs.into_iter().flatten().flatten() {
+        let Some(cfg) = std::fs::read(dir.path().join("config.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        else {
+            continue;
+        };
+        let extra = cfg["extra_networks"].as_array().into_iter().flatten();
+        for ip in std::iter::once(&cfg["ip"]).chain(extra.map(|a| &a["ip"])) {
+            if let Some(ip) = ip.as_str() {
+                out.insert(ip.to_owned());
+            }
+        }
+    }
+    out
 }
 
 /// One message, plus where its interface index lives.
@@ -508,6 +549,60 @@ mod tests {
         // IFLA_LINKINFO is nested, so the message is comfortably larger
         // than a bare link message.
         assert!(m.len() > 60, "got {}", m.len());
+    }
+
+    #[test]
+    fn addresses_asked_for_at_once_are_all_different() {
+        let d = std::env::temp_dir().join(format!("rustainer-ipam-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let d = d.clone();
+                std::thread::spawn(move || {
+                    (0..40)
+                        .map(|_| allocate(&d).unwrap().ip)
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        let mut all: Vec<Ipv4Addr> = threads
+            .into_iter()
+            .flat_map(|t| t.join().unwrap())
+            .collect();
+        let handed_out = all.len();
+        all.sort();
+        all.dedup();
+        assert_eq!(
+            all.len(),
+            handed_out,
+            "the same address was handed out twice"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn an_address_still_held_is_passed_over_when_the_counter_wraps() {
+        let d = std::env::temp_dir().join(format!("rustainer-ipam-wrap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("containers/a")).unwrap();
+        let n = Network {
+            name: "t".into(),
+            bridge: "rtest0".into(),
+            gateway: Ipv4Addr::new(10, 9, 8, 1),
+            prefix: 24,
+            internal: false,
+        };
+        std::fs::write(
+            d.join("containers/a/config.json"),
+            r#"{"ip":"10.9.8.2","extra_networks":[{"ip":"10.9.8.3"}]}"#,
+        )
+        .unwrap();
+        // At the end of the range: the next one wraps.
+        std::fs::write(d.join("ipam-rtest0"), "250").unwrap();
+        assert_eq!(allocate_in(&d, &n).unwrap().ip, Ipv4Addr::new(10, 9, 8, 4));
+        assert_eq!(allocate_in(&d, &n).unwrap().ip, Ipv4Addr::new(10, 9, 8, 5));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
