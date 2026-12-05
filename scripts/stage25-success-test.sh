@@ -690,11 +690,16 @@ if "$B" run --rm "$IMG" true >/dev/null 2>&1; then
         "$(D network inspect -f '{{.Internal}}' closednet 2>&1) $(D network inspect -f '{{.Internal}}' plainnet 2>&1)" "true false"
     # Somewhere that is neither a container nor this machine: another
     # network namespace, a cable away. Reaching it means being forwarded.
-    NS="s25out$$"
-    if ip netns add "$NS" 2>/dev/null && ip link add "o$$a" type veth peer name "o$$b" 2>/dev/null; then
-        ip link set "o$$b" netns "$NS"
+    # Held open by a process rather than given a name: a named one
+    # leaves /run/netns mounted, which stage 8 would count as a leak.
+    unshare -n sleep 600 &
+    NSPID=$!
+    sleep 0.3
+    IN() { nsenter -t "$NSPID" -n "$@"; }
+    if IN true 2>/dev/null && ip link add "o$$a" type veth peer name "o$$b" 2>/dev/null; then
+        ip link set "o$$b" netns "$NSPID"
         ip addr add 10.250.25.1/30 dev "o$$a"; ip link set "o$$a" up
-        ip netns exec "$NS" ip addr add 10.250.25.2/30 dev "o$$b"; ip netns exec "$NS" ip link set "o$$b" up
+        IN ip addr add 10.250.25.2/30 dev "o$$b"; IN ip link set "o$$b" up
         REACH() { D run --rm --network "$1" "$IMG" sh -c 'ping -c 1 -W 2 10.250.25.2 >/dev/null 2>&1 && echo out || echo closed' 2>&1 | tail -1; }
         if [ "$(REACH plainnet)" = "out" ]; then
             check "a container on an internal network reaches nothing outside it" "$(REACH closednet)" "closed"
@@ -712,7 +717,7 @@ if "$B" run --rm "$IMG" true >/dev/null 2>&1; then
     else
         skip "internal network: no second network namespace to stand outside in"
     fi
-    ip netns del "$NS" 2>/dev/null
+    kill "$NSPID" 2>/dev/null
     D network rm plainnet closednet >/dev/null 2>&1
 else
     skip "internal network: no bridge network for this user"
