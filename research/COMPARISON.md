@@ -517,7 +517,8 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   `network`, `volume`, `build`, `events` and `top`, with `-i` and `-it`,
   labels and `--filter` - and stage 25 drives it with the real CLI.
   Stage 26 drives it with Docker's own Compose plugin, unmodified: up,
-  scale, recreate, exec, build, down. What is still missing is answered
+  scale, recreate, exec, build, down, and waiting on a dependency's
+  health check (`service_healthy`, `up --wait`). What is still missing is answered
   with a named 501 or a named gRPC status: renaming a
   running container, `search`, plugins. Replicas sharing one alias are all listed, and each
   client's list starts at a different one, which spreads clients across
