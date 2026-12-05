@@ -823,6 +823,127 @@ impl Client {
     }
 }
 
+/// Whether `server` accepts `creds` (`user:password`): what `docker
+/// login` asks before the client keeps them.
+///
+/// The registry's own sign-in, not a guess: `/v2/` is asked, and its
+/// challenge answered - with the credentials themselves for Basic, or
+/// at the token service it names for Bearer. A registry that asks for
+/// nothing accepts anyone, and that is said too.
+pub fn check_login(server: &str, creds: &str) -> Result<(), String> {
+    let host = server
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .filter(|h| !h.is_empty())
+        .unwrap_or("docker.io");
+    let r = Reference::parse(&format!("{host}/login"))?;
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .new_agent();
+    let url = format!("{}/v2/", r.base_url());
+    let basic = format!("Basic {}", base64(creds.as_bytes()));
+    let first = agent.get(&url).call().map_err(|e| format!("{url}: {e}"))?;
+    if first.status().as_u16() != 401 {
+        return match first.status().as_u16() {
+            200..300 => Ok(()),
+            other => Err(format!("{url}: HTTP {other}")),
+        };
+    }
+    let challenge = first
+        .headers()
+        .get("www-authenticate")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    // Never the body in an error: a page may echo what was sent.
+    let refused = |status: u16| format!("{host} refused the sign-in (HTTP {status})");
+    if !challenge.to_ascii_lowercase().starts_with("bearer") {
+        let again = agent
+            .get(&url)
+            .header("Authorization", &basic)
+            .call()
+            .map_err(|e| format!("{url}: {e}"))?;
+        return match again.status().as_u16() {
+            200..300 => Ok(()),
+            other => Err(refused(other)),
+        };
+    }
+    let realm =
+        challenge_field(&challenge, "realm").ok_or("the registry names no token service")?;
+    // The password goes where the registry points, so only over TLS -
+    // or to this machine, which is how a test registry is run.
+    if !realm.starts_with("https://") && !url.starts_with("http://") {
+        return Err(format!(
+            "{host} asks for the password over plain HTTP; not sent"
+        ));
+    }
+    let service = challenge_field(&challenge, "service").unwrap_or_else(|| r.endpoint());
+    let token_url = format!("{realm}?service={service}");
+    let resp = agent
+        .get(&token_url)
+        .header("Authorization", &basic)
+        .call()
+        .map_err(|e| format!("{realm}: {e}"))?;
+    match resp.status().as_u16() {
+        200..300 => Ok(()),
+        other => Err(refused(other)),
+    }
+}
+
+/// `docker search`: Docker Hub's repositories matching `term`, as the
+/// Docker API lists them.
+pub fn hub_search(term: &str, limit: u64) -> Result<Vec<serde_json::Value>, String> {
+    let base =
+        std::env::var("RUSTAINER_HUB_URL").unwrap_or_else(|_| "https://hub.docker.com".into());
+    // A term is a few words: anything else is not put into a URL.
+    let query: String = term
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || "-_./".contains(*c))
+        .collect();
+    if query.is_empty() {
+        return Err("nothing to search for".into());
+    }
+    let url = format!(
+        "{base}/v2/search/repositories/?query={query}&page_size={}",
+        limit.clamp(1, 100)
+    );
+    let agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(std::time::Duration::from_secs(30)))
+        .build()
+        .new_agent();
+    let resp = agent.get(&url).call().map_err(|e| format!("{url}: {e}"))?;
+    let status = resp.status().as_u16();
+    if !(200..300).contains(&status) {
+        return Err(format!("{url}: HTTP {status}"));
+    }
+    let mut body = Vec::new();
+    resp.into_body()
+        .into_reader()
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut body)
+        .map_err(|e| format!("{url}: {e}"))?;
+    let doc = serde_json::from_slice::<serde_json::Value>(&body).unwrap_or_default();
+    Ok(doc["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            serde_json::json!({
+                "name": r["repo_name"].as_str().unwrap_or("").trim_start_matches("library/"),
+                "description": r["short_description"].as_str().unwrap_or(""),
+                "star_count": r["star_count"].as_u64().unwrap_or(0),
+                "is_official": r["is_official"] == true,
+                "is_automated": false,
+            })
+        })
+        .collect())
+}
+
 /// Pull `name="value"` out of a `WWW-Authenticate` header.
 /// Base64, for one `Authorization: Basic` header.
 ///

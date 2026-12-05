@@ -1053,6 +1053,37 @@ impl Server {
                 }
             }
             ("POST", ["images", "create"]) => self.docker_pull(stream, req),
+            // `docker login`: the registry is asked whether it accepts
+            // them. Nothing is kept here - the client keeps them, and
+            // sends them with each pull and push.
+            ("POST", ["auth"]) => {
+                let a: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let creds = format!(
+                    "{}:{}",
+                    a["username"].as_str().unwrap_or(""),
+                    a["password"].as_str().unwrap_or("")
+                );
+                let server = a["serveraddress"].as_str().unwrap_or("");
+                match rustainer_image::registry::check_login(server, &creds) {
+                    Ok(()) => ok(
+                        stream,
+                        200,
+                        &json!({ "Status": "Login Succeeded", "IdentityToken": "" }),
+                    ),
+                    Err(e) => fail(stream, 401, &e),
+                }
+            }
+            ("GET", ["images", "search"]) => {
+                let limit = req
+                    .param("limit")
+                    .and_then(|l| l.parse().ok())
+                    .unwrap_or(25);
+                let term = req.param("term").unwrap_or_default();
+                match rustainer_image::registry::hub_search(&term, limit) {
+                    Ok(found) => ok(stream, 200, &Value::Array(found)),
+                    Err(e) => fail(stream, 500, &e),
+                }
+            }
             ("POST", ["images", "prune"]) => self.docker_prune(stream, req, "images"),
             ("POST", ["containers", "prune"]) => self.docker_prune(stream, req, "containers"),
             ("POST", ["volumes", "prune"]) => self.docker_prune(stream, req, "volumes"),
