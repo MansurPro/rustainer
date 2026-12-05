@@ -6735,6 +6735,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 secrets,
                 binds,
                 ssh,
+                tmpfs,
             } => {
                 if args.warm.is_some() && binds.iter().any(|b| b.0.is_some()) {
                     cleanup_staging();
@@ -6924,6 +6925,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                         }))
                         .collect(),
                     command: expanded.iter().map(OsString::from).collect(),
+                    tmpfs: tmpfs.clone(),
                     ..Default::default()
                 };
                 let _ = cmd_run(paths, run).with_context(|| format!("running step {}", n + 1))?;
