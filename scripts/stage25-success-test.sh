@@ -244,6 +244,8 @@ EOF
         "$(D image inspect -f '{{index .Config.Labels "from-flag"}} {{index .Config.Labels "from-file"}}' bklabel:1 2>&1)" "yes yes"
     contains "docker image inspect shows the health check an image carries" \
         "$(D image inspect -f '{{json .Config.Healthcheck.Test}}' bklabel:1 2>&1)" '"true"]'
+    contains "docker history says what made each layer of an image built here" \
+        "$(D history --no-trunc --format '{{.CreatedBy}}' bklabel:1 2>&1 | head -3 | tr '\n' '|')" "echo from-a-here-document"
     check "a here-document in the Dockerfile is run" "$(D run --rm --network none bklabel:1 cat /h 2>/dev/null)" "from-a-here-document"
     contains "an output this builder cannot write is refused, not skipped" \
         "$(timeout -s KILL 120 "$DOCKER" build --network none --output "type=local,dest=$SCRATCH/out" "$SCRATCH/ctx" 2>&1)" "is not implemented"

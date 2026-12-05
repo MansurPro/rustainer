@@ -6231,14 +6231,35 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
 
     // By index, not by iterator: a base image's ONBUILD instructions are
     // inserted after its FROM while the list is being walked.
+    // The instruction in hand, and how many layers there were before it.
+    let mut step: Option<(String, usize)> = None;
     let mut next = 0usize;
     while next < instructions.len() {
         let n = next;
         next += 1;
         let total = instructions.len();
         let ins = &instructions[n].clone();
+        // What the instruction before this one came to, now that it is
+        // done: a line of the image's history, and whether it made a
+        // layer. Here, at the top, because that instruction left by
+        // more than one door.
+        if let Some((what, layers_before)) = step.take()
+            && let Some(history) = &mut built.history
+        {
+            let made = built.diff_ids.len().saturating_sub(layers_before);
+            for _ in 0..made.max(1) {
+                let mut entry = serde_json::json!({ "created_by": what });
+                if made == 0 {
+                    entry["empty_layer"] = true.into();
+                }
+                history.push(entry);
+            }
+        }
         if skipping && !matches!(ins, Instruction::From { .. }) {
             continue;
+        }
+        if !matches!(ins, Instruction::From { .. } | Instruction::Platform(_)) {
+            step = Some((build::describe(ins), built.diff_ids.len()));
         }
         println!("[{}/{}] {}", n + 1, total, build::describe(ins));
         match ins {
@@ -6356,6 +6377,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 if reference == "scratch" {
                     // No base at all: the image is only what is copied in.
                     chain = hash(&["from", "scratch"]);
+                    built.history = Some(Vec::new());
                     continue;
                 }
                 let base = match store.local(&reference) {
@@ -6367,6 +6389,15 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 built = build::Built::default();
                 built.layers = base.layers.clone();
                 base_diff_ids = base.diff_ids.clone();
+                // The base image's own history, if it accounts for its
+                // layers one for one - which is what lets ours follow it.
+                built.history = store
+                    .config_json(&reference)
+                    .and_then(|c| serde_json::from_slice::<serde_json::Value>(&c).ok())
+                    .and_then(|c| c["history"].as_array().cloned())
+                    .filter(|h| {
+                        h.iter().filter(|e| e["empty_layer"] != true).count() == base.diff_ids.len()
+                    });
                 base_descriptors = store
                     .manifest_for(&reference)
                     .map(|m| m.layers)
@@ -6971,7 +7002,20 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
         let (k, v) = l.split_once('=').unwrap_or((l, ""));
         built.labels.insert(k.to_owned(), v.to_owned());
     }
-    let config = serde_json::json!({
+    // The last instruction's line, which no later one was there to write.
+    if let Some((what, layers_before)) = step.take()
+        && let Some(history) = &mut built.history
+    {
+        let made = built.diff_ids.len().saturating_sub(layers_before);
+        for _ in 0..made.max(1) {
+            let mut entry = serde_json::json!({ "created_by": what });
+            if made == 0 {
+                entry["empty_layer"] = true.into();
+            }
+            history.push(entry);
+        }
+    }
+    let mut config = serde_json::json!({
         // What it was built for: the platform asked for, or this one.
         "architecture": rustainer_image::registry::normalise_arch(
             args.platform
@@ -7006,6 +7050,9 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
         },
         "rootfs": { "type": "layers", "diff_ids": diff_ids },
     });
+    if let Some(history) = &built.history {
+        config["history"] = serde_json::json!(history);
+    }
     let config_bytes = serde_json::to_vec_pretty(&config)?;
     // A reused layer came without its archive. One is only needed to
     // compress the layer for a registry, and only the first time.

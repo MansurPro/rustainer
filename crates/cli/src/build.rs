@@ -33,6 +33,11 @@ use crate::dockerfile::Instruction;
 pub struct Built {
     pub layers: Vec<PathBuf>,
     pub diff_ids: Vec<String>,
+    /// How the image came to be, an entry an instruction: the base
+    /// image's own, then this build's. `None` when the base image's
+    /// does not account for its layers - a history that does not match
+    /// the layers is worse than none, and then none is written.
+    pub history: Option<Vec<serde_json::Value>>,
     pub env: Vec<String>,
     pub workdir: Option<String>,
     pub user: Option<String>,
