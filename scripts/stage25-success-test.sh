@@ -686,6 +686,12 @@ D start looping >/dev/null 2>&1
 check "starting it then is not an error, and not a second copy" \
     "$? $(ps -eo args 2>/dev/null | grep -c '[s]upervise looping$')" "0 1"
 D rm -f looping >/dev/null 2>&1
+D run --name timed --network none "$IMG" sh -c 'echo early; sleep 3; echo late' >/dev/null 2>&1
+contains "docker logs -t puts the time each line was written in front" \
+    "$(D logs -t timed 2>&1 | head -1 | sed 's/^[0-9]\{4\}-[0-9-]*T[0-9:.]*Z /TIME /')" "TIME early"
+check "docker logs --since leaves out what is older" "$(D logs --since 2s timed 2>&1 | tr '\n' ' ')" "late "
+check "docker logs --until what is newer" "$(D logs --until 2s timed 2>&1 | tr '\n' ' ')" "early "
+D rm -f timed >/dev/null 2>&1
 D system prune -f >/dev/null 2>&1
 check "docker system prune finishes: there is no build cache apart from the images" "$?" "0"
 D volume create kept >/dev/null 2>&1

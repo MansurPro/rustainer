@@ -592,6 +592,46 @@ fn unbase64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Where the last `n` lines of `bytes` begin.
+/// When a log's bytes arrived: the `offset usec` pairs the supervisor
+/// keeps beside it, ascending. Empty for a log that has none.
+// ponytail: the whole index, read again for each use. One line a tenth
+// of a second at most; read its tail only if a log runs for months.
+fn log_times(log: &std::path::Path) -> Vec<(u64, u64)> {
+    let mut idx = log.as_os_str().to_owned();
+    idx.push(".idx");
+    std::fs::read_to_string(idx)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (o, t) = l.split_once(' ')?;
+            Some((o.parse().ok()?, t.parse().ok()?))
+        })
+        .collect()
+}
+
+/// A moment a client names in seconds, with or without a fraction, as
+/// microseconds. Zero, which is how "not asked" is sent, is `None`.
+fn micros(seconds: Option<String>) -> Option<u64> {
+    let s = seconds?.parse::<f64>().ok().filter(|s| *s > 0.0)?;
+    Some((s * 1e6) as u64)
+}
+
+/// A line of a log with the time it was written in front, as `docker
+/// logs -t` shows it.
+fn stamped(times: &[(u64, u64)], offset: u64, line: &[u8]) -> Vec<u8> {
+    let i = times.partition_point(|(o, _)| *o <= offset);
+    let usec = if i > 0 { times[i - 1].1 } else { 0 };
+    let secs = rfc3339(usec / 1_000_000);
+    let mut out = format!(
+        "{}.{:06}000Z ",
+        secs.trim_end_matches('Z'),
+        usec % 1_000_000
+    )
+    .into_bytes();
+    out.extend_from_slice(line);
+    out
+}
+
 fn tail_start(bytes: &[u8], n: usize) -> usize {
     if n == 0 {
         return bytes.len();
@@ -2555,6 +2595,30 @@ impl Server {
                 at[i] = tail_start(&bytes, n) as u64;
             }
         }
+        // `--since` and `--until`: where in each log those moments
+        // fall, by the record of when its bytes arrived.
+        let (since, until) = (micros(req.param("since")), micros(req.param("until")));
+        let mut end = [u64::MAX; 2];
+        for (i, (_, path)) in files.iter().enumerate() {
+            if since.is_none() && until.is_none() {
+                break;
+            }
+            let times = log_times(path);
+            let len = std::fs::metadata(path).map_or(0, |m| m.len());
+            if let Some(s) = since {
+                let from = times.iter().find(|(_, t)| *t >= s).map_or(len, |(o, _)| *o);
+                at[i] = at[i].max(from);
+            }
+            if let Some(u) = until {
+                end[i] = times.iter().find(|(_, t)| *t > u).map_or(len, |(o, _)| *o);
+            }
+        }
+        // `-t`: a line at a time, each with its time in front. What has
+        // been read of a line not yet finished waits here.
+        let stamps = truthy(req.param("timestamps"));
+        let mut held: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        // Up to a moment is not a thing to wait past.
+        let follow = follow && until.is_none();
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             // Read the state BEFORE the files: an exit seen first and
@@ -2572,19 +2636,38 @@ impl Server {
                     continue;
                 };
                 f.seek(SeekFrom::Start(at[i]))?;
+                let times = if stamps { log_times(path) } else { Vec::new() };
                 loop {
-                    let n = f.read(&mut buf)?;
+                    let room = end[i].saturating_sub(at[i]).min(buf.len() as u64) as usize;
+                    let n = f.read(&mut buf[..room])?;
                     if n == 0 {
                         break;
                     }
-                    frame(stream, *kind, &buf[..n])?;
+                    if stamps {
+                        held[i].extend_from_slice(&buf[..n]);
+                        let mut start = at[i] + n as u64 - held[i].len() as u64;
+                        while let Some(nl) = held[i].iter().position(|b| *b == b'\n') {
+                            let line: Vec<u8> = held[i].drain(..=nl).collect();
+                            frame(stream, *kind, &stamped(&times, start, &line))?;
+                            start += line.len() as u64;
+                        }
+                    } else {
+                        frame(stream, *kind, &buf[..n])?;
+                    }
                     at[i] += n as u64;
                     moved = true;
                 }
             }
             stream.flush()?;
             if done && !moved {
-                return Ok(());
+                // A last line that never got its newline.
+                for (i, (kind, path)) in files.iter().enumerate() {
+                    if !held[i].is_empty() {
+                        let start = at[i] - held[i].len() as u64;
+                        frame(stream, *kind, &stamped(&log_times(path), start, &held[i]))?;
+                    }
+                }
+                return stream.flush();
             }
             if !moved {
                 std::thread::sleep(Duration::from_millis(40));
@@ -3782,6 +3865,17 @@ mod tests {
 
     #[test]
     fn times_and_patterns() {
+        let times = [(0, 1_500_000), (10, 61_000_001)];
+        assert_eq!(
+            stamped(&times, 4, b"x"),
+            b"1970-01-01T00:00:01.500000000Z x"
+        );
+        assert_eq!(
+            stamped(&times, 10, b"y"),
+            b"1970-01-01T00:01:01.000001000Z y"
+        );
+        assert_eq!(micros(Some("0".into())), None);
+        assert_eq!(micros(Some("1.5".into())), Some(1_500_000));
         assert_eq!(until_of("90", 1000), Some(90));
         assert_eq!(until_of("1h30m", 10_000), Some(10_000 - 5400));
         assert_eq!(until_of("10s", 5), Some(0));
