@@ -514,13 +514,13 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
 - **Parts of Docker's API.** `rustainer serve` answers the part of the
   Docker Engine API that the `docker` CLI's everyday commands use - `run`,
   `ps`, `logs`, `exec`, `inspect`, `stop`, `rm`, `pull`, `images`,
-  `network`, `volume`, `build`, `events` and `top`, with `-i` and `-it`,
+  `network`, `volume`, `build`, `events`, `top`, `login` and `search`, with `-i` and `-it`,
   labels and `--filter` - and stage 25 drives it with the real CLI.
   Stage 26 drives it with Docker's own Compose plugin, unmodified: up,
   scale, recreate, exec, build, down, and waiting on a dependency's
   health check (`service_healthy`, `up --wait`). What is still missing is answered
   with a named 501 or a named gRPC status: renaming a
-  running container, `search`, plugins. Replicas sharing one alias are all listed, and each
+  running container, plugins. Replicas sharing one alias are all listed, and each
   client's list starts at a different one, which spreads clients across
   them; it is not DNS round-robin, since names here are `/etc/hosts`
   lines. Nothing else has been run against it - no

@@ -288,7 +288,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         p = self.path
         if p == "/v2/" or p == "/v2":
+            # With FAKE_REGISTRY_LOGIN=user:password, signing in is
+            # checked: this is the one call `docker login` makes.
+            want = os.environ.get("FAKE_REGISTRY_LOGIN")
+            if want:
+                import base64
+                given = self.headers.get("Authorization") or ""
+                if given != "Basic " + base64.b64encode(want.encode()).decode():
+                    self.send_response(401)
+                    self.send_header("WWW-Authenticate", 'Basic realm="fake"')
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
             return self._send(b"{}", "application/json")
+        # Docker Hub's search, for `docker search`: one fixed answer.
+        if p.startswith("/v2/search/repositories/"):
+            hit = {"repo_name": "library/found", "short_description": "a thing",
+                   "star_count": 7, "is_official": True, "is_automated": False}
+            n = 0 if "query=nothing" in p else 1
+            return self._send(json.dumps({"results": [hit] * n}).encode(), "application/json")
         # Anything that was pushed is served back, so a push can be
         # followed by a pull of the same reference.
         if "/manifests/" in p:
