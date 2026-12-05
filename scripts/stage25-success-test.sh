@@ -75,7 +75,9 @@ case $? in
 esac
 
 PORT=$((41000 + ($$ % 9000)))
-"$B" serve --addr "127.0.0.1:$PORT" > "$SCRATCH/serve.log" 2>&1 &
+# `docker search` asks Docker Hub; here, the stand-in started further on.
+RPORT=$((33000 + ($$ % 9000)))
+RUSTAINER_HUB_URL="http://127.0.0.1:$RPORT" "$B" serve --addr "127.0.0.1:$PORT" > "$SCRATCH/serve.log" 2>&1 &
 SERVE_PID=$!
 for _ in $(seq 60); do curl -fsS "http://127.0.0.1:$PORT/_ping" >/dev/null 2>&1 && break; sleep 0.2; done
 curl -fsS "http://127.0.0.1:$PORT/_ping" >/dev/null 2>&1 || { echo "the server did not start"; cat "$SCRATCH/serve.log"; exit 2; }
@@ -477,8 +479,7 @@ check "docker history lists how the image was made, newest first and by its id" 
     "$(D history -q tagged:1 2>&1 | head -1 | grep -c missing)" "0"
 contains "docker system df answers" "$(D system df --format '{{.Type}}' 2>&1 | tr '\n' ' ')" "Images"
 if command -v python3 >/dev/null 2>&1; then
-    RPORT=$((33000 + ($$ % 9000)))
-    python3 scripts/fake-registry.py "$SCRATCH/reg" "$RPORT" > "$SCRATCH/reg.out" 2>&1 &
+    FAKE_REGISTRY_LOGIN=tester:right python3 scripts/fake-registry.py "$SCRATCH/reg" "$RPORT" > "$SCRATCH/reg.out" 2>&1 &
     REG_PID=$!
     for _ in $(seq 60); do grep -q '^ready ' "$SCRATCH/reg.out" 2>/dev/null && break; sleep 0.2; done
     D tag "$IMG" "127.0.0.1:$RPORT/pushed:1" >/dev/null 2>&1
@@ -488,6 +489,15 @@ if command -v python3 >/dev/null 2>&1; then
         "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$RPORT/v2/pushed/manifests/1")" "200"
     contains "pushing what is not here is Docker's own error" \
         "$(timeout -s KILL 60 "$DOCKER" push "127.0.0.1:$RPORT/nosuch:1" 2>&1)" "does not exist"
+    # Signing in: the registry is asked, and the client - not this
+    # engine - keeps what it accepted. A config directory of its own,
+    # so nobody's real one is written to.
+    LOGIN() { echo "$1" | DOCKER_CONFIG="$SCRATCH/dockercfg" timeout -s KILL 60 "$DOCKER" login -u tester --password-stdin "127.0.0.1:$RPORT" 2>&1; }
+    contains "docker login is accepted when the registry accepts it" "$(LOGIN right)" "Login Succeeded"
+    LOGIN wrong >/dev/null; RC=$?
+    check "and refused when the registry refuses" "$RC" "1"
+    contains "docker search lists what Docker Hub finds" "$(D search something --format '{{.Name}} {{.StarCount}}' 2>&1)" "found 7"
+    check "and nothing when it finds nothing" "$(D search nothing --format '{{.Name}}' 2>&1 | wc -l | tr -d ' ')" "0"
     kill "$REG_PID" 2>/dev/null
     D rmi "127.0.0.1:$RPORT/pushed:1" >/dev/null 2>&1
 else
