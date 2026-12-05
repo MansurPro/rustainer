@@ -500,7 +500,8 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   host's `git`) as the context; `--secret`, `--ssh`
   and `--cache-from` a registry are passed on to it. Not there: cache
   export (which buildx itself refuses with Docker's default driver),
-  several platforms in one build (one at a time works: `--platform`),
+  several platforms in one `docker build` (buildx refuses that with
+  Docker's default driver; `rustainer build --platform a,b` does it),
   other URL contexts, named contexts that are not a directory or an
   image,
   attestations, build history, and any client that sends LLB instead

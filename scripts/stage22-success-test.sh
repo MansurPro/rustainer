@@ -269,6 +269,32 @@ check "rmi --platform removes it" "$("$B" images --platform "linux/$OTHER" 2>&1 
 contains "an archive of another platform's image loads as that platform's" \
     "$("$B" images --platform "linux/$OTHER" 2>&1)" "cross_1"
 check "and not as this machine's" "$("$B" images 2>&1 | grep -c cross_1)" "0"
+# Both platforms in one build, and then one push: a multi-platform
+# image, which is an index naming each platform's manifest.
+case "$(uname -m)" in x86_64) HOST_WANT=3e ;; *) HOST_WANT=b7 ;; esac
+timeout 600 "$B" build --network none --platform linux/amd64,linux/arm64 -t "$REG/multi:1" "$SCRATCH/cross" >/dev/null 2>&1
+check "build --platform a,b builds the image for each" \
+    "$( ("$B" images; "$B" images --platform "linux/$OTHER") 2>&1 | grep -c 'multi_1')" "2"
+PUSHED=$(timeout 300 "$B" push "$REG/multi:1" 2>&1); RC=$?
+check "push of a name with two platforms succeeds" "$RC" "0"
+contains "and sends both, under one index" "$PUSHED" "pushed $REG/multi:1"
+check "the registry holds an index naming two platforms" \
+    "$(curl -fsS -H 'Accept: application/vnd.oci.image.index.v1+json' "http://$REG/v2/multi/manifests/1" 2>&1 | grep -o '"architecture"' | wc -l | tr -d ' ')" "2"
+export RUSTAINER_IMAGE_ROOT="$SCRATCH/images5"
+mkdir -p "$RUSTAINER_IMAGE_ROOT"
+timeout 300 "$B" pull "$REG/multi:1" >/dev/null 2>&1
+timeout 300 "$B" pull --platform "linux/$OTHER" "$REG/multi:1" >/dev/null 2>&1
+elf() { od -An -tx1 -j18 -N1 "$1" 2>/dev/null | tr -d ' '; }
+# Each pulled image's own busybox, found through its newest layer set.
+MINE=$(find "$RUSTAINER_IMAGE_ROOT" -type f -path "*/bin/busybox" -exec sh -c 'od -An -tx1 -j18 -N1 "$1" | tr -d " "' _ {} \; | sort -u | tr '\n' ' ')
+check "pulled back, there is a build for each platform" "$MINE" "$(printf '%s\n%s\n' "$HOST_WANT" "$WANT" | sort | tr '\n' ' ')"
+check "and the plain name is this machine's" \
+    "$("$B" images 2>&1 | grep -c multi_1) $("$B" images --platform "linux/$OTHER" 2>&1 | grep -c multi_1)" "1 1"
+export RUSTAINER_IMAGE_ROOT="$SCRATCH/images4"
+timeout 300 "$B" push --platform "linux/$OTHER" "$REG/multi:1" --to "$REG/single:1" >/dev/null 2>&1
+check "push --platform sends one platform's image, as a plain manifest" \
+    "$(curl -fsS -H 'Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.oci.image.index.v1+json' "http://$REG/v2/single/manifests/1" 2>&1 | grep -c '"layers"')" "1"
+
 # Running another platform's programs needs an emulator the kernel
 # knows about, which is the machine's business and not this engine's.
 case "$OTHER" in amd64) OTHER_M=x86_64 ;; *) OTHER_M=aarch64 ;; esac
