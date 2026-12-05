@@ -523,8 +523,28 @@ check "and with -a removes it" "$(D volume ls --format '{{.Name}}' 2>&1 | grep -
 D network create prunenet >/dev/null 2>&1
 D network prune -f >/dev/null 2>&1
 check "docker network prune removes a network nothing is on" "$(D network ls --format '{{.Name}}' 2>&1 | grep -c prunenet)" "0"
+D run --name oldone --network none --label keep=no "$IMG" true >/dev/null 2>&1
+D run --name plainone --network none "$IMG" true >/dev/null 2>&1
+D container prune -f --filter until=1h >/dev/null 2>&1
+check "container prune --filter until= leaves what is newer than that" \
+    "$(D ps -a --format '{{.Names}}' 2>&1 | grep -cE '^(oldone|plainone)$')" "2"
+D container prune -f --filter label=keep=no >/dev/null 2>&1
+check "--filter label= removes only what carries the label" \
+    "$(D ps -a --format '{{.Names}}' 2>&1 | grep -E '^(oldone|plainone)$' | tr '\n' ' ')" "plainone "
+# Times are kept to the second, so "older than a second" takes two.
+sleep 2.1
+D container prune -f --filter until=1s >/dev/null 2>&1
+check "and until= removes what is older" "$(D ps -a --format '{{.Names}}' 2>&1 | grep -c '^plainone$')" "0"
+contains "a time that is not one is refused" "$(D container prune -f --filter until=soon 2>&1)" "not a time"
+D create --name holds --network none -v /held "$IMG" true >/dev/null 2>&1
+D start holds >/dev/null 2>&1; sleep 0.5
+D volume prune -f >/dev/null 2>&1
+check "volume prune leaves an unnamed volume its container still has" "$(D volume ls -q 2>&1 | grep -c '^[0-9a-f]\{64\}$')" "1"
+D rm -f holds >/dev/null 2>&1
+D volume prune -f >/dev/null 2>&1
+check "and removes it once nothing has it" "$(D volume ls -q 2>&1 | grep -c '^[0-9a-f]\{64\}$')" "0"
 contains "a prune with a filter this engine does not apply is refused" \
-    "$(D container prune -f --filter until=1h 2>&1)" "invalid filter"
+    "$(D volume prune -f --filter until=1h 2>&1)" "invalid filter"
 D rm -f staying >/dev/null 2>&1
 
 echo
@@ -666,6 +686,27 @@ D start looping >/dev/null 2>&1
 check "starting it then is not an error, and not a second copy" \
     "$? $(ps -eo args 2>/dev/null | grep -c '[s]upervise looping$')" "0 1"
 D rm -f looping >/dev/null 2>&1
+D run -d --name writer --network none "$IMG" sh -c 'head -c 300000 /dev/zero > /big; sleep 300' >/dev/null 2>&1
+sleep 0.5
+check "docker ps -s says how much a container has written" \
+    "$(D ps -s --filter name=writer --format '{{.Size}}' 2>&1 | grep -c '^300kB')" "1"
+check "and docker inspect -s the same in bytes" "$(D inspect -s -f '{{.SizeRw}}' writer 2>&1)" "300000"
+D rm -f writer >/dev/null 2>&1
+D run --name twice --network none "$IMG" echo said-once >/dev/null 2>&1
+check "docker start -a shows what the container prints now, not what it printed before" \
+    "$(timeout -s KILL 30 "$DOCKER" start -a twice 2>/dev/null | grep -c said-once)" "1"
+check "and docker logs still has both runs" "$(D logs twice 2>/dev/null | grep -c said-once)" "2"
+D rm -f twice >/dev/null 2>&1
+D create -i --name fedlater --network none "$IMG" cat >/dev/null 2>&1
+check "docker start -ai gives a created container its input" \
+    "$(echo typed-in | timeout -s KILL 30 "$DOCKER" start -ai fedlater 2>/dev/null)" "typed-in"
+D rm -f fedlater >/dev/null 2>&1
+D run --name timed --network none "$IMG" sh -c 'echo early; sleep 3; echo late' >/dev/null 2>&1
+contains "docker logs -t puts the time each line was written in front" \
+    "$(D logs -t timed 2>&1 | head -1 | sed 's/^[0-9]\{4\}-[0-9-]*T[0-9:.]*Z /TIME /')" "TIME early"
+check "docker logs --since leaves out what is older" "$(D logs --since 2s timed 2>&1 | tr '\n' ' ')" "late "
+check "docker logs --until what is newer" "$(D logs --until 2s timed 2>&1 | tr '\n' ' ')" "early "
+D rm -f timed >/dev/null 2>&1
 D system prune -f >/dev/null 2>&1
 check "docker system prune finishes: there is no build cache apart from the images" "$?" "0"
 D volume create kept >/dev/null 2>&1

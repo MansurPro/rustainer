@@ -402,6 +402,34 @@ fn unix_of(time: &str) -> u64 {
     u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).unwrap_or(0)
 }
 
+/// The moment an `until` filter names, in seconds since 1970: a time
+/// (`2024-05-01T10:00:00`, or seconds), or how long ago (`36h`,
+/// `1h30m`). `None` for anything else, which is refused.
+fn until_of(value: &str, now: u64) -> Option<u64> {
+    if let Ok(at) = value.parse::<u64>() {
+        return Some(at);
+    }
+    if value.contains('-') {
+        return Some(unix_of(value)).filter(|at| *at > 0);
+    }
+    let (mut ago, mut digits) = (0u64, String::new());
+    for c in value.chars() {
+        let unit = match c {
+            '0'..='9' => {
+                digits.push(c);
+                continue;
+            }
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            _ => return None,
+        };
+        ago = ago.checked_add(digits.parse::<u64>().ok()?.checked_mul(unit)?)?;
+        digits.clear();
+    }
+    digits.is_empty().then(|| now.saturating_sub(ago))
+}
+
 /// `user:password` from the `X-Registry-Auth` a client sends: base64 of
 /// a JSON document with both, or an identity token this does not speak.
 fn registry_auth(req: &http::Request) -> Option<String> {
@@ -564,6 +592,46 @@ fn unbase64(text: &str) -> Option<Vec<u8>> {
 }
 
 /// Where the last `n` lines of `bytes` begin.
+/// When a log's bytes arrived: the `offset usec` pairs the supervisor
+/// keeps beside it, ascending. Empty for a log that has none.
+// ponytail: the whole index, read again for each use. One line a tenth
+// of a second at most; read its tail only if a log runs for months.
+fn log_times(log: &std::path::Path) -> Vec<(u64, u64)> {
+    let mut idx = log.as_os_str().to_owned();
+    idx.push(".idx");
+    std::fs::read_to_string(idx)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let (o, t) = l.split_once(' ')?;
+            Some((o.parse().ok()?, t.parse().ok()?))
+        })
+        .collect()
+}
+
+/// A moment a client names in seconds, with or without a fraction, as
+/// microseconds. Zero, which is how "not asked" is sent, is `None`.
+fn micros(seconds: Option<String>) -> Option<u64> {
+    let s = seconds?.parse::<f64>().ok().filter(|s| *s > 0.0)?;
+    Some((s * 1e6) as u64)
+}
+
+/// A line of a log with the time it was written in front, as `docker
+/// logs -t` shows it.
+fn stamped(times: &[(u64, u64)], offset: u64, line: &[u8]) -> Vec<u8> {
+    let i = times.partition_point(|(o, _)| *o <= offset);
+    let usec = if i > 0 { times[i - 1].1 } else { 0 };
+    let secs = rfc3339(usec / 1_000_000);
+    let mut out = format!(
+        "{}.{:06}000Z ",
+        secs.trim_end_matches('Z'),
+        usec % 1_000_000
+    )
+    .into_bytes();
+    out.extend_from_slice(line);
+    out
+}
+
 fn tail_start(bytes: &[u8], n: usize) -> usize {
     if n == 0 {
         return bytes.len();
@@ -792,6 +860,15 @@ impl Server {
                             l.sort_by_key(|c| std::cmp::Reverse(c["Created"].as_u64()));
                             l.truncate(n);
                         }
+                        // `-s`: asked for, because it is a walk of files.
+                        if truthy(req.param("size")) {
+                            for c in &mut l {
+                                let name = c["Names"][0].as_str().unwrap_or("").to_owned();
+                                let (rw, root) = self.sizes(name.trim_start_matches('/'));
+                                c["SizeRw"] = json!(rw);
+                                c["SizeRootFs"] = json!(root);
+                            }
+                        }
                         ok(stream, 200, &Value::Array(l))
                     }
                     Err(e) => fail(stream, 400, &e),
@@ -970,10 +1047,17 @@ impl Server {
             },
             ("GET", ["containers", id, "logs"]) => {
                 let follow = truthy(req.param("follow"));
-                self.docker_follow(stream, req, id, follow)
+                self.docker_follow(stream, req, id, follow, true)
             }
             ("GET", ["containers", id, "json"]) => match self.docker_inspect(id) {
-                Some(v) => ok(stream, 200, &v),
+                Some(mut v) => {
+                    if truthy(req.param("size")) {
+                        let (rw, root) = self.sizes(id);
+                        v["SizeRw"] = json!(rw);
+                        v["SizeRootFs"] = json!(root);
+                    }
+                    ok(stream, 200, &v)
+                }
                 None => fail(stream, 404, &format!("No such container: {id}")),
             },
             ("DELETE", ["containers", id]) => self.docker_rm(stream, req, id),
@@ -1809,8 +1893,8 @@ impl Server {
         // `-v /data`, a destination and nothing else: a volume nobody
         // named, made for this container and removed with it when that
         // is asked for. Given a name here, it is a volume like any other.
-        // ponytail: an image's own VOLUME lines are not given one - their
-        // data stays in the container's layer; add when someone needs it.
+        // (An image's own VOLUME lines are the engine's to see to: it
+        // keeps their data beside the container.)
         let taken: Vec<String> = spec["HostConfig"]["Binds"]
             .as_array()
             .into_iter()
@@ -2475,7 +2559,10 @@ impl Server {
         let tty = note["Tty"] == true;
         let stdin = truthy(req.param("stdin")) && note["OpenStdin"] == true;
         if self.paths.dir(id).exists() || !(tty || stdin) {
-            return self.docker_follow(stream, req, id, true);
+            // What it prints from now on. What it printed before - a
+            // container started again has a log already - is `logs`,
+            // or an attach that asks for it.
+            return self.docker_follow(stream, req, id, true, truthy(req.param("logs")));
         }
         let w = wires(tty)?;
         if tty {
@@ -2499,6 +2586,7 @@ impl Server {
         req: &http::Request,
         id: &str,
         follow: bool,
+        replay: bool,
     ) -> std::io::Result<()> {
         if !self.paths.dir(id).exists() && !self.note_path(id).exists() {
             return fail(stream, 404, &format!("No such container: {id}"));
@@ -2518,6 +2606,25 @@ impl Server {
             (2u8, self.paths.stderr_log(id)),
         ];
         let mut at = [0u64; 2];
+        if !replay {
+            for (i, (_, path)) in files.iter().enumerate() {
+                at[i] = std::fs::metadata(path).map_or(0, |m| m.len());
+            }
+        }
+        // Attached to one that has already exited: `start -a` attaches
+        // and then starts, so the exit on record is the last run's and
+        // not the end of this one. Waited for a while, not for ever -
+        // nothing says a start is coming.
+        let before = State::load(&self.paths, id)
+            .ok()
+            .filter(|st| !replay && st.observed_status() == Status::Exited)
+            // Which run: the second it started in, and as what process.
+            .map(|st| (st.started_at, st.init_pid));
+        let began = std::time::Instant::now();
+        let last_run = |st: &State| {
+            before == Some((st.started_at, st.init_pid))
+                && began.elapsed() < Duration::from_secs(30)
+        };
         // `--tail N`: start each stream N lines from its end.
         // ponytail: per stream, so `--tail 5` can show five lines of
         // each. The two logs carry no shared clock to interleave by.
@@ -2527,13 +2634,37 @@ impl Server {
                 at[i] = tail_start(&bytes, n) as u64;
             }
         }
+        // `--since` and `--until`: where in each log those moments
+        // fall, by the record of when its bytes arrived.
+        let (since, until) = (micros(req.param("since")), micros(req.param("until")));
+        let mut end = [u64::MAX; 2];
+        for (i, (_, path)) in files.iter().enumerate() {
+            if since.is_none() && until.is_none() {
+                break;
+            }
+            let times = log_times(path);
+            let len = std::fs::metadata(path).map_or(0, |m| m.len());
+            if let Some(s) = since {
+                let from = times.iter().find(|(_, t)| *t >= s).map_or(len, |(o, _)| *o);
+                at[i] = at[i].max(from);
+            }
+            if let Some(u) = until {
+                end[i] = times.iter().find(|(_, t)| *t > u).map_or(len, |(o, _)| *o);
+            }
+        }
+        // `-t`: a line at a time, each with its time in front. What has
+        // been read of a line not yet finished waits here.
+        let stamps = truthy(req.param("timestamps"));
+        let mut held: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
+        // Up to a moment is not a thing to wait past.
+        let follow = follow && until.is_none();
         let mut buf = vec![0u8; 32 * 1024];
         loop {
             // Read the state BEFORE the files: an exit seen first and
             // output read second cannot miss the last lines.
             let done = !follow
                 || match State::load(&self.paths, id) {
-                    Ok(st) => st.observed_status() == Status::Exited,
+                    Ok(st) => st.observed_status() == Status::Exited && !last_run(&st),
                     // Not started yet (attach comes before start), or
                     // already removed.
                     Err(_) => !self.note_path(id).exists(),
@@ -2544,19 +2675,38 @@ impl Server {
                     continue;
                 };
                 f.seek(SeekFrom::Start(at[i]))?;
+                let times = if stamps { log_times(path) } else { Vec::new() };
                 loop {
-                    let n = f.read(&mut buf)?;
+                    let room = end[i].saturating_sub(at[i]).min(buf.len() as u64) as usize;
+                    let n = f.read(&mut buf[..room])?;
                     if n == 0 {
                         break;
                     }
-                    frame(stream, *kind, &buf[..n])?;
+                    if stamps {
+                        held[i].extend_from_slice(&buf[..n]);
+                        let mut start = at[i] + n as u64 - held[i].len() as u64;
+                        while let Some(nl) = held[i].iter().position(|b| *b == b'\n') {
+                            let line: Vec<u8> = held[i].drain(..=nl).collect();
+                            frame(stream, *kind, &stamped(&times, start, &line))?;
+                            start += line.len() as u64;
+                        }
+                    } else {
+                        frame(stream, *kind, &buf[..n])?;
+                    }
                     at[i] += n as u64;
                     moved = true;
                 }
             }
             stream.flush()?;
             if done && !moved {
-                return Ok(());
+                // A last line that never got its newline.
+                for (i, (kind, path)) in files.iter().enumerate() {
+                    if !held[i].is_empty() {
+                        let start = at[i] - held[i].len() as u64;
+                        frame(stream, *kind, &stamped(&log_times(path), start, &held[i]))?;
+                    }
+                }
+                return stream.flush();
             }
             if !moved {
                 std::thread::sleep(Duration::from_millis(40));
@@ -2651,7 +2801,11 @@ impl Server {
                 "Cmd": command,
                 "Env": note.as_ref().map(|n| n["Env"].clone()).unwrap_or(json!([])),
                 "Hostname": st.as_ref().and_then(|s| s.hostname.clone()).unwrap_or_default(),
-                "Tty": false,
+                // Whether it has a terminal and takes input: `docker start
+                // -ai` asks before it decides what to attach.
+                "Tty": note.as_ref().is_some_and(|n| n["Tty"] == true),
+                "OpenStdin": note.as_ref().is_some_and(|n| n["OpenStdin"] == true),
+                "StdinOnce": note.as_ref().is_some_and(|n| n["StdinOnce"] == true),
                 "Labels": labels_of(note.as_ref()),
             },
             "RestartCount": st.as_ref().map_or(0, |s| s.restarts),
@@ -2672,6 +2826,29 @@ impl Server {
             out["Config"]["Healthcheck"] = h;
         }
         Some(out)
+    }
+
+    /// What a container has written, and that with its image under it,
+    /// in bytes.
+    // ponytail: the image's part is its layers as they were pulled,
+    // compressed - the store does not keep what they unpack to.
+    fn sizes(&self, id: &str) -> (u64, u64) {
+        let written = Config::load(&self.paths, id)
+            .ok()
+            .and_then(|c| c.overlay_dir)
+            .map_or(0, |d| {
+                crate::du(
+                    &std::path::Path::new(&d).join("upper"),
+                    &mut crate::DU_BUDGET.clone(),
+                )
+            });
+        let image = self
+            .read_note(id)
+            .and_then(|n| n["Image"].as_str().map(str::to_owned))
+            .and_then(|i| self.docker_image_inspect(&i))
+            .and_then(|i| i["Size"].as_u64())
+            .unwrap_or(0);
+        (written, written + image)
     }
 
     /// The health check's latest verdict, for a container that has one:
@@ -2764,13 +2941,27 @@ impl Server {
         // Filters this does not apply are refused: a prune that ignored
         // one would remove more than was asked for.
         let known: &[&str] = match what {
-            "images" => &["dangling"],
-            "volumes" => &["all"],
-            _ => &[],
+            "images" => &["dangling", "until", "label"],
+            "volumes" => &["all", "label"],
+            _ => &["until", "label"],
         };
         if let Some(bad) = wanted.keys().find(|k| !known.contains(&k.as_str())) {
             return fail(stream, 400, &format!("invalid filter '{bad}'"));
         }
+        // Only what was made before a moment, and only what carries
+        // every label asked for.
+        let now = rustainer_core::state::now();
+        let mut before = u64::MAX;
+        for v in wanted.get("until").into_iter().flatten() {
+            match until_of(v, now) {
+                Some(at) => before = before.min(at),
+                None => return fail(stream, 400, &format!("not a time or a duration: {v}")),
+            }
+        }
+        let labels: Vec<String> = wanted.get("label").cloned().unwrap_or_default();
+        let asked = |item: &Value, created: u64| {
+            created < before && labels.iter().all(|l| has_label(&item["Labels"], l))
+        };
         let yes = |key: &str| {
             wanted
                 .get(key)
@@ -2785,7 +2976,11 @@ impl Server {
         match what {
             "containers" => {
                 for c in self.docker_ps(true) {
-                    if c["State"] == "running" || c["State"] == "paused" {
+                    if matches!(
+                        c["State"].as_str(),
+                        Some("running" | "paused" | "restarting")
+                    ) || !asked(&c, c["Created"].as_u64().unwrap_or(0))
+                    {
                         continue;
                     }
                     let name = c["Names"][0]
@@ -2824,10 +3019,18 @@ impl Server {
                         .iter()
                         .filter_map(|(_, note)| note["Image"].as_str().map(str::to_owned))
                         .collect();
+                    let listed = self.docker_images();
                     for (key, _) in store.list().unwrap_or_default() {
                         let Some(name) = store.name_of(&key) else {
                             continue;
                         };
+                        if !listed
+                            .iter()
+                            .find(|i| i["RepoTags"][0] == name.as_str())
+                            .is_some_and(|i| asked(i, i["Created"].as_u64().unwrap_or(0)))
+                        {
+                            continue;
+                        }
                         let Some(image) = store.local(&name) else {
                             continue;
                         };
@@ -2853,12 +3056,18 @@ impl Server {
                 )
             }
             "volumes" => {
-                // Without `--all`, only volumes nobody named - and those
-                // live and die with their container here.
-                if yes("all") {
+                // Without `--all`, only volumes nobody named: the ones
+                // made for a `-v /path`, which have an id for a name.
+                // The engine refuses any a container still has.
+                {
                     for v in self.docker_volumes() {
                         let name = v["Name"].as_str().unwrap_or("").to_owned();
-                        if self.capture(&["volume", "rm", &name]).0 == 0 {
+                        let unnamed =
+                            name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit());
+                        if (yes("all") || unnamed)
+                            && asked(&v, 0)
+                            && self.capture(&["volume", "rm", &name]).0 == 0
+                        {
                             self.set_labels("volume", &name, &Value::Null);
                             gone.push(name);
                         }
@@ -2874,7 +3083,10 @@ impl Server {
                 for n in self.docker_networks() {
                     let name = n["Name"].as_str().unwrap_or("").to_owned();
                     // The engine refuses one a container is still on.
+                    // When a network was made is not kept: all of them
+                    // are older than any moment asked about.
                     if !matches!(name.as_str(), "bridge" | "host" | "none")
+                        && asked(&n, 0)
                         && self.capture(&["network", "rm", &name]).0 == 0
                     {
                         self.set_labels("network", &name, &Value::Null);
@@ -3719,6 +3931,23 @@ mod tests {
 
     #[test]
     fn times_and_patterns() {
+        let times = [(0, 1_500_000), (10, 61_000_001)];
+        assert_eq!(
+            stamped(&times, 4, b"x"),
+            b"1970-01-01T00:00:01.500000000Z x"
+        );
+        assert_eq!(
+            stamped(&times, 10, b"y"),
+            b"1970-01-01T00:01:01.000001000Z y"
+        );
+        assert_eq!(micros(Some("0".into())), None);
+        assert_eq!(micros(Some("1.5".into())), Some(1_500_000));
+        assert_eq!(until_of("90", 1000), Some(90));
+        assert_eq!(until_of("1h30m", 10_000), Some(10_000 - 5400));
+        assert_eq!(until_of("10s", 5), Some(0));
+        assert_eq!(until_of("1970-01-02T00:00:00", 0), Some(86400));
+        assert_eq!(until_of("soon", 0), None);
+        assert_eq!(until_of("5x", 0), None);
         assert_eq!(unix_of("1970-01-02T00:00:01Z"), 86401);
         assert_eq!(
             rfc3339(unix_of("2024-02-29T23:59:58Z")),
