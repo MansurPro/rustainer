@@ -518,7 +518,13 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   labels and `--filter` - and stage 25 drives it with the real CLI.
   Stage 26 drives it with Docker's own Compose plugin, unmodified: up,
   scale, recreate, exec, build, down, and waiting on a dependency's
-  health check (`service_healthy`, `up --wait`). What is still missing is answered
+  health check (`service_healthy`, `up --wait`). A third audit went
+  looking for options accepted and not honoured, and found some that
+  mattered: `network create --internal` made an ordinary network,
+  `volume rm` removed a volume from under a container, `kill -s` killed
+  whatever signal was named. Those are done properly now, and what is
+  still not done - volume and network drivers, UDP publishing, `-P` -
+  is refused or warned about by name. What is still missing is answered
   with a named 501 or a named gRPC status: renaming a
   running container, plugins. Replicas sharing one alias are all listed, and each
   client's list starts at a different one, which spreads clients across

@@ -146,6 +146,10 @@ pub struct ChildPlan {
     hostname: Option<CString>,
     /// The image's `WorkingDir`, entered after the pivot.
     workdir: Option<CString>,
+    /// Each directory on the way to it, outermost first: made, if the
+    /// working directory turns out not to be there. Built here because
+    /// the child cannot allocate a path.
+    workdir_chain: Vec<CString>,
     /// Namespaces to **join**, in order, before anything else (`exec`).
     ///
     /// Empty for a container being created. For `exec` this is where the
@@ -282,8 +286,21 @@ impl ChildPlan {
             Some(h) => Some(cstr(h, "the hostname")?),
             None => None,
         };
+        let mut workdir_chain = Vec::new();
         let workdir = match workdir {
-            Some(w) => Some(cstr(w, "the working directory")?),
+            Some(w) => {
+                let bytes = w.as_bytes();
+                for (i, b) in bytes.iter().enumerate().skip(1) {
+                    if *b == b'/' {
+                        workdir_chain.push(cstr(
+                            OsStr::from_bytes(&bytes[..i]),
+                            "the working directory",
+                        )?);
+                    }
+                }
+                workdir_chain.push(cstr(w, "the working directory")?);
+                Some(cstr(w, "the working directory")?)
+            }
             None => None,
         };
 
@@ -312,6 +329,7 @@ impl ChildPlan {
             envp: envp_ptrs,
             hostname,
             workdir,
+            workdir_chain,
             join,
             cgroup_ns,
             loopback,
@@ -482,10 +500,20 @@ pub unsafe fn child_main(plan: &ChildPlan) -> ! {
     //
     // After the pivot and before the privilege drop: a WorkingDir that only
     // root can enter is common in real images.
+    //
+    // One that is not there is made, as Docker makes it: `-w /work` on an
+    // image that has no `/work` is asking for the directory, not for an
+    // error. Where it cannot be made - a read-only root - the error is
+    // the original one.
     if let Some(w) = &plan.workdir
         && let Err(e) = sys::chdir(w)
     {
-        fail(plan, Step::WorkingDirectory, 0, e);
+        for dir in &plan.workdir_chain {
+            let _ = sys::mkdir(dir, 0o755);
+        }
+        if sys::chdir(w).is_err() {
+            fail(plan, Step::WorkingDirectory, 0, e);
+        }
     }
 
     // 8. Open the start rendezvous - but do not wait on it yet.

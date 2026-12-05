@@ -207,8 +207,11 @@ check "creating without an image is refused" \
 
 echo
 echo "9. images and volumes are listed, and a key the API prints is a key it accepts"
-timeout 60 "$B" run -d --network none --layer "$BASE" -v apivol:/v /bin/sleep 30 >/dev/null 2>&1
+VOLUSER=$(timeout 60 "$B" run -d --network none --layer "$BASE" -v apivol:/v /bin/sleep 30 2>/dev/null)
 contains "volumes are listed" "$(curl -fsS "$URL/api/volumes")" "apivol"
+contains "a volume a container still has is not removed from under it" \
+    "$(curl -sS -X DELETE "$URL/api/volumes/apivol")" "in use"
+"$B" rm -f "$VOLUSER" >/dev/null 2>&1
 RC=$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE "$URL/api/volumes/apivol")
 check "a volume can be removed through the API" "$RC" "200"
 contains "images are listed" "$(curl -fsS "$URL/api/images")" "["

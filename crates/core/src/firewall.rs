@@ -91,7 +91,11 @@ pub trait Firewall {
     ///
     /// Called with the full list each time, and rebuilt from empty, so
     /// a network that was removed stops being isolated against.
-    fn ensure_isolation(&self, bridges: &[String]) -> Result<(), Error>;
+    ///
+    /// `internal` are the bridges of networks made with `--internal`:
+    /// nothing is forwarded onto or off those at all, which is the
+    /// whole of what the word promises.
+    fn ensure_isolation(&self, bridges: &[String], internal: &[String]) -> Result<(), Error>;
 
     /// Is a policy somebody else set going to drop our traffic anyway?
     ///
@@ -296,7 +300,7 @@ impl Firewall for Nft {
         Ok(())
     }
 
-    fn ensure_isolation(&self, bridges: &[String]) -> Result<(), Error> {
+    fn ensure_isolation(&self, bridges: &[String], internal: &[String]) -> Result<(), Error> {
         // A chain of our own, flushed and rebuilt. `nft` evaluates rules
         // in order within a chain, and the accepts added above are in
         // the same chain - so the jump has to be INSERTED at the top
@@ -304,6 +308,14 @@ impl Firewall for Nft {
         // ever considered for dropping.
         run_ok("nft", &["add", "chain", "ip", TABLE, ISOLATION]);
         run_ok("nft", &["flush", "chain", "ip", TABLE, ISOLATION]);
+        for i in internal {
+            for rule in [
+                format!("iifname \"{i}\" oifname != \"{i}\" counter drop"),
+                format!("iifname != \"{i}\" oifname \"{i}\" counter drop"),
+            ] {
+                run("nft", &["add", "rule", "ip", TABLE, ISOLATION, &rule])?;
+            }
+        }
         for a in bridges {
             for b in bridges {
                 if a == b {
@@ -442,7 +454,7 @@ impl Firewall for Iptables {
         Ok(())
     }
 
-    fn ensure_isolation(&self, bridges: &[String]) -> Result<(), Error> {
+    fn ensure_isolation(&self, bridges: &[String], internal: &[String]) -> Result<(), Error> {
         // Our own chain, created once and flushed every time, so a
         // removed network stops being isolated against and a re-added
         // one is not isolated twice.
@@ -452,6 +464,14 @@ impl Firewall for Iptables {
             .stderr(std::process::Stdio::null())
             .status();
         run_owned("iptables", &with_wait(&["-F", ISOLATION]))?;
+        for i in internal {
+            for rule in [
+                ["-A", ISOLATION, "-i", i, "!", "-o", i, "-j", "DROP"],
+                ["-A", ISOLATION, "!", "-i", i, "-o", i, "-j", "DROP"],
+            ] {
+                run_owned("iptables", &with_wait(&rule))?;
+            }
+        }
         for a in bridges {
             for b in bridges {
                 if a == b {

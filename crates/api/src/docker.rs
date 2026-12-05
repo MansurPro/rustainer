@@ -719,11 +719,37 @@ impl Server {
             ("GET", ["version"]) => ok(stream, 200, &self.docker_version()),
             ("GET", ["info"]) => ok(stream, 200, &self.docker_info()),
             ("GET", ["containers", "json"]) => {
-                let f = filters(req);
+                let mut f = filters(req);
+                // `-n 3`, `-l`: the newest few, whatever their state.
+                let limit = req
+                    .param("limit")
+                    .and_then(|l| l.parse::<usize>().ok())
+                    .filter(|n| *n > 0);
                 // Asking for a status is asking for the stopped ones too.
-                let all = truthy(req.param("all")) || f.contains_key("status");
+                let all = truthy(req.param("all")) || f.contains_key("status") || limit.is_some();
+                let mut items = self.docker_ps(all);
+                // Made before, or since, a container that is named.
+                for (key, newer) in [("before", false), ("since", true)] {
+                    let Some(named) = f.remove(key) else {
+                        continue;
+                    };
+                    let asked = named.first().map(String::as_str).unwrap_or("");
+                    let at = self.resolve(asked).and_then(|n| {
+                        let name = json!(format!("/{n}"));
+                        let all = self.docker_ps(true);
+                        all.iter().find(|c| c["Names"][0] == name)?["Created"].as_u64()
+                    });
+                    let Some(at) = at else {
+                        return Some(fail(stream, 404, &format!("No such container: {asked}")));
+                    };
+                    items.retain(|c| {
+                        c["Created"]
+                            .as_u64()
+                            .is_some_and(|c| if newer { c > at } else { c < at })
+                    });
+                }
                 let listed = keep(
-                    self.docker_ps(all),
+                    items,
                     &f,
                     &[
                         BY_LABEL,
@@ -761,7 +787,13 @@ impl Server {
                     ],
                 );
                 match listed {
-                    Ok(l) => ok(stream, 200, &Value::Array(l)),
+                    Ok(mut l) => {
+                        if let Some(n) = limit {
+                            l.sort_by_key(|c| std::cmp::Reverse(c["Created"].as_u64()));
+                            l.truncate(n);
+                        }
+                        ok(stream, 200, &Value::Array(l))
+                    }
                     Err(e) => fail(stream, 400, &e),
                 }
             }
@@ -779,7 +811,13 @@ impl Server {
                 self.docker_simple(stream, id, &["stop", "--time", &t, id])
             }
             ("POST", ["containers", id, "kill"]) => {
-                self.docker_simple(stream, id, &["stop", "--time", "0", id])
+                let signal = req
+                    .param("signal")
+                    .filter(|s| {
+                        !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '+')
+                    })
+                    .unwrap_or_else(|| "KILL".into());
+                self.docker_simple(stream, id, &["kill", "--signal", &signal, id])
             }
             ("POST", ["containers", id, "restart"]) => {
                 self.docker_simple(stream, id, &["restart", id])
@@ -1042,8 +1080,13 @@ impl Server {
                         // Every image here has a name, so none dangles.
                         ("dangling", |_, v| v == "false" || v == "0"),
                         ("reference", |i, v| {
-                            let name = i["RepoTags"][0].as_str().unwrap_or("");
-                            glob(v, name) || glob(v, repository(name))
+                            // As it is stored, and as it is typed:
+                            // `alpine` for `docker.io/library/alpine`.
+                            let full = i["RepoTags"][0].as_str().unwrap_or("");
+                            let hub = full.strip_prefix("docker.io/").unwrap_or(full);
+                            [full, hub, hub.strip_prefix("library/").unwrap_or(hub)]
+                                .iter()
+                                .any(|n| glob(v, n) || glob(v, repository(n)))
                         }),
                     ],
                 );
@@ -1085,6 +1128,12 @@ impl Server {
                 }
             }
             ("POST", ["images", "prune"]) => self.docker_prune(stream, req, "images"),
+            // No build cache apart from the images: nothing to remove.
+            ("POST", ["build", "prune"]) => ok(
+                stream,
+                200,
+                &json!({ "CachesDeleted": [], "SpaceReclaimed": 0 }),
+            ),
             ("POST", ["containers", "prune"]) => self.docker_prune(stream, req, "containers"),
             ("POST", ["volumes", "prune"]) => self.docker_prune(stream, req, "volumes"),
             ("POST", ["networks", "prune"]) => self.docker_prune(stream, req, "networks"),
@@ -1228,7 +1277,36 @@ impl Server {
                     .into_iter()
                     .find(|n| n["Name"] == *name)
                 {
-                    Some(n) => ok(stream, 200, &n),
+                    Some(mut n) => {
+                        // Who is on it, which only an inspect is asked.
+                        let mut on = serde_json::Map::new();
+                        // An address with its prefix, which is how a
+                        // client parses it.
+                        let prefix = n["IPAM"]["Config"][0]["Subnet"]
+                            .as_str()
+                            .and_then(|s| s.split('/').nth(1))
+                            .map_or_else(
+                                || rustainer_core::net::SUBNET_PREFIX.to_string(),
+                                str::to_owned,
+                            );
+                        for c in self.docker_ps(false) {
+                            let at = &c["NetworkSettings"]["Networks"][*name];
+                            if let (Some(id), Some(ip)) = (
+                                c["Id"].as_str(),
+                                at["IPAddress"].as_str().filter(|ip| !ip.is_empty()),
+                            ) {
+                                on.insert(
+                                    id.to_owned(),
+                                    json!({
+                                        "Name": c["Names"][0].as_str().unwrap_or("").trim_start_matches('/'),
+                                        "IPv4Address": format!("{ip}/{prefix}"),
+                                    }),
+                                );
+                            }
+                        }
+                        n["Containers"] = Value::Object(on);
+                        ok(stream, 200, &n)
+                    }
                     None => fail(stream, 404, &format!("network {name} not found")),
                 }
             }
@@ -1237,7 +1315,30 @@ impl Server {
                 let Some(name) = spec["Name"].as_str().filter(|n| is_name(n)) else {
                     return Some(fail(stream, 400, "a network name is required"));
                 };
+                // Asked for and not there is a refusal, not a bridge
+                // that is quietly something else.
+                // An overlay is taken: with one machine in the swarm,
+                // the network that spans it is a bridge.
+                if let Some(d) = spec["Driver"]
+                    .as_str()
+                    .filter(|d| !matches!(*d, "" | "bridge" | "overlay"))
+                {
+                    return Some(fail(
+                        stream,
+                        400,
+                        &format!(
+                            "rustainer does not implement the {d} network driver, only bridge"
+                        ),
+                    ));
+                }
+                let warning = match spec["EnableIPv6"] == true {
+                    true => "rustainer does not implement IPv6 networks: this one is IPv4 only",
+                    false => "",
+                };
                 let mut args = vec!["network", "create", name];
+                if spec["Internal"] == true {
+                    args.push("--internal");
+                }
                 if let Some(subnet) = spec["IPAM"]["Config"][0]["Subnet"]
                     .as_str()
                     .filter(|s| is_name(s))
@@ -1249,7 +1350,7 @@ impl Server {
                 match code {
                     0 => {
                         self.set_labels("network", name, &spec["Labels"]);
-                        ok(stream, 201, &json!({ "Id": name, "Warning": "" }))
+                        ok(stream, 201, &json!({ "Id": name, "Warning": warning }))
                     }
                     _ if err.contains("already exists") => fail(stream, 409, &err),
                     _ => fail(stream, 400, &err),
@@ -1347,6 +1448,22 @@ impl Server {
             }
             ("POST", ["volumes", "create"]) => {
                 let spec: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                // A volume here is a directory. One asked to be an NFS
+                // export or a tmpfs would be neither, and its data
+                // would land somewhere nobody chose.
+                let driver = spec["Driver"].as_str().unwrap_or("");
+                if !matches!(driver, "" | "local")
+                    || spec["DriverOpts"]
+                        .as_object()
+                        .is_some_and(|o| !o.is_empty())
+                {
+                    return Some(fail(
+                        stream,
+                        400,
+                        "rustainer does not implement volume drivers or driver options: \
+                         a volume is a directory on this machine",
+                    ));
+                }
                 let name = match spec["Name"].as_str().filter(|n| !n.is_empty()) {
                     Some(n) if !is_name(n) => {
                         return Some(fail(stream, 400, &format!("not a valid volume name: {n}")));
@@ -1541,7 +1658,8 @@ impl Server {
             };
             let observed = st.observed_status();
             let running = matches!(observed, Status::Running | Status::Created);
-            if !all && !running {
+            let restarting = st.restarting();
+            if !all && !running && !restarting {
                 continue;
             }
             let cfg = Config::load(&self.paths, id).ok();
@@ -1560,6 +1678,9 @@ impl Server {
                 }
             } else if running {
                 "Up".to_owned()
+            } else if restarting {
+                let code = st.exit_code.or(st.signal.map(|s| 128 + s)).unwrap_or(-1);
+                format!("Restarting ({code})")
             } else {
                 // Killed by a signal is 128 plus the signal, as a shell
                 // and Docker both report it.
@@ -1576,12 +1697,13 @@ impl Server {
                 "State": match (paused, running) {
                     (true, _) => "paused",
                     (_, true) => "running",
+                    _ if restarting => "restarting",
                     _ => "exited",
                 },
                 "Status": status,
                 "Health": { "Status": health.as_deref().unwrap_or("none"), "FailingStreak": 0 },
                 "Ports": cfg.as_ref().map(|c| c.ports.iter().map(|p| json!({
-                    "IP": "0.0.0.0", "PrivatePort": p.container_port,
+                    "IP": p.host_ip.to_string(), "PrivatePort": p.container_port,
                     "PublicPort": p.host_port, "Type": "tcp",
                 })).collect::<Vec<_>>()).unwrap_or_default(),
                 "Labels": labels_of(note.as_ref()),
@@ -1665,10 +1787,79 @@ impl Server {
                 &format!("Conflict. The container name \"/{id}\" is already in use"),
             );
         }
+        // `container:` followed by an id, as Compose writes
+        // `network_mode: service:web`: the engine knows names.
+        for key in ["NetworkMode", "IpcMode"] {
+            let Some(other) = spec["HostConfig"][key]
+                .as_str()
+                .and_then(|m| m.strip_prefix("container:"))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            match self.resolve(&other) {
+                Some(name) => spec["HostConfig"][key] = json!(format!("container:{name}")),
+                None => return fail(stream, 404, &format!("No such container: {other}")),
+            }
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         spec["CreatedAt"] = json!(now);
+        // `-v /data`, a destination and nothing else: a volume nobody
+        // named, made for this container and removed with it when that
+        // is asked for. Given a name here, it is a volume like any other.
+        // ponytail: an image's own VOLUME lines are not given one - their
+        // data stays in the container's layer; add when someone needs it.
+        let taken: Vec<String> = spec["HostConfig"]["Binds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.as_str()?.split(':').nth(1).map(str::to_owned))
+            .chain(
+                spec["HostConfig"]["Mounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["Target"].as_str().map(str::to_owned)),
+            )
+            .collect();
+        let wanted: Vec<String> = spec["Volumes"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(path, _)| path.clone())
+            .filter(|p| p.starts_with('/') && !p.contains(':') && !taken.contains(p))
+            .collect();
+        let mut anonymous = Vec::new();
+        let unnamed = || -> std::io::Result<String> {
+            let mut b = [0u8; 32];
+            std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+            Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+        };
+        // The same thing as Compose writes it: a volume mount that
+        // names no volume.
+        for m in spec["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if m["Type"] == "volume" && m["Source"].as_str().is_none_or(str::is_empty) {
+                let name = unnamed()?;
+                m["Source"] = json!(name);
+                anonymous.push(name);
+            }
+        }
+        for path in wanted {
+            let name = unnamed()?;
+            let bind = json!(format!("{name}:{path}"));
+            match spec["HostConfig"]["Binds"].as_array_mut() {
+                Some(binds) => binds.push(bind),
+                None => spec["HostConfig"]["Binds"] = json!([bind]),
+            }
+            anonymous.push(name);
+        }
+        spec["AnonymousVolumes"] = json!(anonymous);
         let mut b = [0u8; 32];
         std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
         let long: String = b.iter().map(|x| format!("{x:02x}")).collect();
@@ -1807,6 +1998,21 @@ impl Server {
         }
         if set(&spec["MacAddress"]) {
             out.push("rustainer does not implement --mac-address: the engine chooses one".into());
+        }
+        if host["PublishAllPorts"] == true {
+            out.push("rustainer does not implement -P: name each port to publish with -p".into());
+        }
+        for port in host["PortBindings"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(p, _)| p)
+        {
+            if port.contains('/') && !port.ends_with("/tcp") {
+                out.push(format!(
+                    "rustainer does not implement -p {port}: only TCP ports are published"
+                ));
+            }
         }
         out
     }
@@ -2154,6 +2360,7 @@ impl Server {
         if !existed && !self.note_path(id).exists() {
             return fail(stream, 404, &format!("No such container: {id}"));
         }
+        let note = self.read_note(id).filter(|_| truthy(req.param("v")));
         if existed {
             let mut args = vec!["rm"];
             if truthy(req.param("force")) {
@@ -2166,7 +2373,18 @@ impl Server {
             }
         }
         let _ = std::fs::remove_file(self.note_path(id));
+        self.drop_anonymous(note.as_ref());
         empty(stream, 204)
+    }
+
+    /// Remove the volumes that were made for one container and never
+    /// named. One another container has since been given is refused by
+    /// the engine, and stays.
+    fn drop_anonymous(&self, note: Option<&Value>) {
+        let names = note.and_then(|n| n["AnonymousVolumes"].as_array());
+        for name in names.into_iter().flatten().filter_map(Value::as_str) {
+            let _ = self.capture(&["volume", "rm", name]);
+        }
     }
 
     /// Say, when the container has exited, with what.
@@ -2206,8 +2424,10 @@ impl Server {
                             }
                             std::thread::sleep(Duration::from_millis(20));
                         }
+                        let note = self.read_note(id);
                         let _ = self.capture(&["rm", "--force", id]);
                         let _ = std::fs::remove_file(self.note_path(id));
+                        self.drop_anonymous(note.as_ref());
                     }
                     break json!({ "StatusCode": code });
                 }
@@ -2358,12 +2578,29 @@ impl Server {
                 .as_ref()
                 .and_then(|s| s.init_pid)
                 .is_some_and(|p| rustainer_core::cgroup::frozen(p, id));
+        // Between two runs under a restart policy: its supervisor is
+        // waiting to start it again.
+        let restarting = st.as_ref().is_some_and(State::restarting);
         let status = match observed {
             None => "created",
             Some(_) if paused => "paused",
             Some(_) if running => "running",
+            Some(_) if restarting => "restarting",
             Some(_) => "exited",
         };
+        // Published ports, as `docker port` reads them.
+        let mut ports = serde_json::Map::new();
+        for p in cfg.iter().flat_map(|c| &c.ports) {
+            let binds = ports
+                .entry(format!("{}/tcp", p.container_port))
+                .or_insert_with(|| json!([]));
+            if let Some(list) = binds.as_array_mut() {
+                list.push(json!({
+                    "HostIp": p.host_ip.to_string(),
+                    "HostPort": p.host_port.to_string(),
+                }));
+            }
+        }
         let health = self.health(id);
         // What was asked for, where a note has it; a check that came
         // with the image is known here only by its verdicts.
@@ -2398,7 +2635,7 @@ impl Server {
                 "Status": status,
                 "Running": running,
                 "Paused": paused,
-                "Restarting": false,
+                "Restarting": restarting,
                 "OOMKilled": st.as_ref().is_some_and(|s| s.oom_killed),
                 "Dead": false,
                 "Pid": st.as_ref().and_then(|s| s.init_pid).filter(|_| running).unwrap_or(0),
@@ -2417,10 +2654,11 @@ impl Server {
                 "Tty": false,
                 "Labels": labels_of(note.as_ref()),
             },
+            "RestartCount": st.as_ref().map_or(0, |s| s.restarts),
             "HostConfig": note.as_ref().map(|n| n["HostConfig"].clone()).unwrap_or(json!({})),
             "NetworkSettings": {
                 "IPAddress": ip,
-                "Ports": {},
+                "Ports": ports,
                 "Networks": networks_of(cfg.as_ref(), note.as_ref()),
             },
             "Mounts": mounts_of(note.as_ref()),
@@ -3264,18 +3502,18 @@ impl Server {
     /// read from where `network create` records them.
     fn docker_networks(&self) -> Vec<Value> {
         let labels = |name: &str| self.labels("network", name);
-        let shape = |name: &str, driver: &str, ipam: Value| {
+        let shape = |name: &str, driver: &str, ipam: Value, internal: bool| {
             json!({
                 "Name": name, "Id": name, "Created": rfc3339(0), "Scope": "local",
-                "Driver": driver, "EnableIPv6": false, "Internal": false,
+                "Driver": driver, "EnableIPv6": false, "Internal": internal,
                 "Attachable": false, "Ingress": false, "Containers": {}, "Options": {},
                 "Labels": labels(name), "IPAM": { "Driver": "default", "Config": ipam },
             })
         };
         let mut out = vec![
-            shape("bridge", "bridge", json!([])),
-            shape("host", "host", json!([])),
-            shape("none", "null", json!([])),
+            shape("bridge", "bridge", json!([]), false),
+            shape("host", "host", json!([]), false),
+            shape("none", "null", json!([]), false),
         ];
         let mut made = Vec::new();
         let dir = Store::default_root().join("networks");
@@ -3289,11 +3527,18 @@ impl Server {
             let (Some(name), Some(gw)) = (n["name"].as_str(), n["gateway"].as_str()) else {
                 continue;
             };
-            let subnet = format!("{gw}/{}", n["prefix"]);
+            // The network's own address, not its gateway's.
+            let prefix = n["prefix"].as_u64().unwrap_or(24).min(32) as u32;
+            let base = gw
+                .parse::<std::net::Ipv4Addr>()
+                .map(|g| u32::from(g) & u32::MAX.checked_shl(32 - prefix).unwrap_or(0))
+                .map(std::net::Ipv4Addr::from)
+                .map_or_else(|_| gw.to_owned(), |a| a.to_string());
             made.push(shape(
                 name,
                 "bridge",
-                json!([{ "Subnet": subnet, "Gateway": gw }]),
+                json!([{ "Subnet": format!("{base}/{prefix}"), "Gateway": gw }]),
+                n["internal"] == true,
             ));
         }
         made.sort_by_key(|n| n["Name"].as_str().map(str::to_owned));
@@ -3312,7 +3557,15 @@ impl Server {
             out.push(json!({
                 "Labels": self.labels("volume", &name),
                 "Name": name, "Driver": "local",
-                "Mountpoint": e.path().display().to_string(), "CreatedAt": rfc3339(0),
+                "Mountpoint": e.path().display().to_string(),
+                // Birth time where the filesystem keeps one.
+                "CreatedAt": rfc3339(
+                    e.metadata()
+                        .ok()
+                        .and_then(|m| m.created().or(m.modified()).ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_secs()),
+                ),
                 "Options": {}, "Scope": "local",
             }));
         }
@@ -3332,8 +3585,16 @@ impl Server {
                     "Id": i["digest"],
                     "RepoTags": [name],
                     "RepoDigests": [],
-                    "Created": unix_of(i["created"].as_str().unwrap_or("")),
-                    "Size": i["size"].as_u64().unwrap_or(0),
+                    // No date of its own: when it was named here.
+                    "Created": match unix_of(i["created"].as_str().unwrap_or("")) {
+                        0 => i["reference"]
+                            .as_str()
+                            .and_then(|r| store.tagged_at(r))
+                            .unwrap_or(0),
+                        at => at,
+                    },
+                    // What a pull transfers: the layers, compressed.
+                    "Size": i["compressed_size"].as_u64().unwrap_or(0),
                     "SharedSize": -1,
                     "Containers": -1,
                     "Labels": store.labels(name),
@@ -3349,12 +3610,20 @@ impl Server {
             .config_json(name)
             .and_then(|c| serde_json::from_slice::<Value>(&c).ok())
             .and_then(|c| c["created"].as_str().map(unix_of))
+            .filter(|at| *at > 0)
+            .or_else(|| store.tagged_at(name))
             .unwrap_or(0);
+        let size = self
+            .docker_images()
+            .iter()
+            .find(|i| i["Id"] == image.digest.as_str())
+            .map_or(json!(0), |i| i["Size"].clone());
         Some(json!({
             "Id": image.digest,
             "RepoTags": [name],
             "RepoDigests": [],
             "Created": rfc3339(created),
+            "Metadata": { "LastTagTime": rfc3339(created) },
             "Os": "linux",
             "Architecture": arch(),
             "Config": {
@@ -3363,7 +3632,7 @@ impl Server {
                 "User": image.user.unwrap_or_default(),
             },
             "RootFS": { "Type": "layers", "Layers": image.diff_ids },
-            "Size": 0,
+            "Size": size,
         }))
     }
 

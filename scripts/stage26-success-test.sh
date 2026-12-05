@@ -287,6 +287,31 @@ check "docker compose down removes what was created and never started" \
     "$(D ps -a -q --filter label=com.docker.compose.project=well 2>&1 | wc -l | tr -d ' ')" "0"
 
 echo
+echo "4d. One service inside another's network, and a volume nobody named"
+mkdir -p "$SCRATCH/share"
+cat > "$SCRATCH/share/compose.yaml" <<EOF
+services:
+  main:
+    image: $IMG
+    command: sh -c 'while :; do echo from-main | nc -l -p 80; done'
+    volumes:
+      - /cache
+  side:
+    image: $IMG
+    command: sleep 300
+    network_mode: "service:main"
+EOF
+SHARE() { (cd "$SCRATCH/share" && timeout -s KILL 120 "$DOCKER" compose "$@"); }
+SHARE up -d >/dev/null 2>&1
+check "docker compose up starts a service with network_mode: service:" "$?" "0"
+check "which reaches the other on localhost" \
+    "$(for _ in 1 2 3 4 5; do R=$(SHARE exec -T side sh -c 'nc -w 3 127.0.0.1 80 </dev/null' 2>/dev/null | head -1); [ -n "$R" ] && break; sleep 0.5; done; echo "$R")" "from-main"
+check "a volume given only a destination is there to write to" \
+    "$(SHARE exec -T main sh -c 'touch /cache/x && echo written' 2>&1)" "written"
+SHARE down -v -t 1 >/dev/null 2>&1
+check "and docker compose down -v takes it away" "$(D volume ls -q 2>&1 | grep -c '^[0-9a-f]\{64\}$')" "0"
+
+echo
 echo "5. Down"
 COMPOSE stop -t 1 >/dev/null 2>&1
 check "docker compose stop stops everything" "$(COMPOSE ps -q 2>&1 | wc -l | tr -d ' ')" "0"

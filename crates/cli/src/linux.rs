@@ -200,6 +200,13 @@ enum Command {
     Pause { id: String },
     /// Let a paused container run again.
     Unpause { id: String },
+    /// Send a running container a signal: KILL unless another is named.
+    Kill {
+        id: String,
+        /// By name, with or without SIG, or by number.
+        #[arg(short, long, default_value = "KILL")]
+        signal: String,
+    },
     /// Copy files between a running container and the host.
     ///
     /// `cp web:/etc/hosts .` and `cp ./site web:/srv`. With `-` for the
@@ -1324,6 +1331,9 @@ enum NetworkCmd {
         /// `10.89.N.0/24` by default, picked from what is free.
         #[arg(long)]
         subnet: Option<String>,
+        /// Its containers reach each other and nothing else.
+        #[arg(long)]
+        internal: bool,
     },
     /// List networks.
     Ls,
@@ -1602,6 +1612,23 @@ fn real_main() -> Result<ExitCode> {
         Command::Stats { no_stream, ids } => cmd_stats(&paths, ids, no_stream),
         Command::Pause { id } => cmd_pause(&paths, &id, true),
         Command::Unpause { id } => cmd_pause(&paths, &id, false),
+        Command::Kill { id, signal } => match parse_signal(&signal)? {
+            // KILL ends it, so it goes the way a stop does and is
+            // recorded as one: a restart policy does not undo it.
+            9 => cmd_stop(&paths, StopArgs { id, time: 0 }),
+            n => {
+                supervise::signal(&paths, &id, n)
+                    .with_context(|| format!("{id} is not running"))?;
+                rustainer_core::events::record(
+                    &paths,
+                    "kill",
+                    &id,
+                    serde_json::json!({ "signal": n }),
+                );
+                println!("{id}");
+                Ok(ExitCode::SUCCESS)
+            }
+        },
         Command::Cp(a) => cp::cmd_cp(&paths, cli_root.as_deref(), a),
         Command::Export(a) => cp::cmd_export(&paths, a),
         Command::Rename { id, name } => cmd_rename(&paths, &id, &name),
@@ -2909,6 +2936,28 @@ fn cmd_start(paths: &Paths, id: &str) -> Result<ExitCode> {
     if matches!(st.observed_status(), Status::Running | Status::Created) {
         bail!("{id} is already running");
     }
+    // Exited, and its supervisor still there. Either it is on its way
+    // out, which takes a moment - or it is waiting to start the
+    // container again under a restart policy, and a second supervisor
+    // beside it would be two of everything. Then the start that was
+    // asked for is already going to happen.
+    //
+    // One that has been told to stop is leaving, however long its
+    // backoff has left to run - ten seconds at most - and is waited for:
+    // `restart` is a stop and then this.
+    let began = std::time::Instant::now();
+    while st.restarting() {
+        let leaving = supervise::stop_was_requested(paths, id);
+        let patience = Duration::from_secs(if leaving { 12 } else { 1 });
+        if began.elapsed() > patience {
+            if leaving {
+                bail!("{id} was stopped and its supervisor has not left; try again");
+            }
+            println!("{id}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // Everything a start needs is in the stored config, and the
     // supervisor already knows how to bring a container up from it more
     // than once - that is what a restart policy is. So this is `run`
@@ -3057,7 +3106,11 @@ fn all_networks() -> Vec<rustainer_core::net::Network> {
 fn cmd_network(paths: &Paths, cmd: NetworkCmd) -> Result<ExitCode> {
     use rustainer_core::net::Network;
     match cmd {
-        NetworkCmd::Create { name, subnet } => {
+        NetworkCmd::Create {
+            name,
+            subnet,
+            internal,
+        } => {
             if name.is_empty()
                 || !name
                     .chars()
@@ -3105,6 +3158,7 @@ fn cmd_network(paths: &Paths, cmd: NetworkCmd) -> Result<ExitCode> {
                 bridge: Network::bridge_for(&name),
                 gateway,
                 prefix,
+                internal,
             };
             std::fs::write(&path, serde_json::to_vec_pretty(&net)?)?;
             rustainer_core::events::record(
@@ -5226,6 +5280,22 @@ fn cmd_volume(paths: &Paths, cmd: VolumeCmd) -> Result<ExitCode> {
         }
         VolumeCmd::Rm { name } => {
             let p = volume_dir(&name, true)?;
+            // Any container, running or not: one that is stopped still
+            // expects to find its data when it is started again.
+            let users: Vec<String> = paths
+                .list()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|id| {
+                    Config::load(paths, id).is_ok_and(|c| c.volumes.iter().any(|v| v.source == p))
+                })
+                .collect();
+            if !users.is_empty() {
+                bail!(
+                    "volume {name} is in use by container(s): {}. Remove them first.",
+                    users.join(", ")
+                );
+            }
             std::fs::remove_dir_all(&p).with_context(|| format!("removing the volume {name}"))?;
             println!("{name}");
         }

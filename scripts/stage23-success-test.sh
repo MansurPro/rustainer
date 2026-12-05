@@ -254,6 +254,21 @@ for c in both inner outer; do "$B" rm --force "$c" >/dev/null 2>&1; done
 check "nothing of their interfaces is left on the host" "$(ls /sys/class/net | grep -c '^rtv')" "0"
 
 echo
+echo "8c. Started together, each gets an address of its own"
+# How Compose starts a project: all at once. (The race this guards
+# against is too narrow to hit from here; the allocator's own test
+# hammers it with threads. This checks the whole path stays right.)
+"$B" network create crowd >/dev/null 2>&1
+for i in 1 2 3 4 5 6 7 8; do
+    "$B" run -d --name "crowd$i" --network crowd "$IMG" sleep 300 >/dev/null 2>&1 &
+done
+wait
+ADDRS=$(for i in 1 2 3 4 5 6 7 8; do R "crowd$i" "ip -4 -o addr show eth0 | sed 's/.*inet \([0-9.]*\).*/\1/'"; done)
+check "eight containers started at once have eight addresses" "$(echo "$ADDRS" | grep -c .) $(echo "$ADDRS" | sort -u | grep -c .)" "8 8"
+for i in 1 2 3 4 5 6 7 8; do "$B" rm --force "crowd$i" >/dev/null 2>&1; done
+"$B" network rm crowd >/dev/null 2>&1
+
+echo
 echo "9. It is all in the event log"
 EV=$("$B" events --since 900 --limit 500)
 contains "creating a network" "$EV" "network-create"
