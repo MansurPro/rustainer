@@ -519,8 +519,7 @@ work not yet done — `research/pass-2/RND.md` §19 says which are which.
   Stage 26 drives it with Docker's own Compose plugin, unmodified: up,
   scale, recreate, exec, build, down. What is still missing is answered
   with a named 501 or a named gRPC status: renaming a
-  running container, connecting a running container to a second
-  network. Replicas sharing one alias are all listed, and each
+  running container, `search`, plugins. Replicas sharing one alias are all listed, and each
   client's list starts at a different one, which spreads clients across
   them; it is not DNS round-robin, since names here are `/etc/hosts`
   lines. Nothing else has been run against it - no

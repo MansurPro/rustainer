@@ -63,7 +63,8 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
   `RUN --mount=type=cache|secret|ssh|bind`, `.dockerignore`, a build cache
   that travels through a registry.
 - **Networking.** Bridge with NAT, published ports, user-defined networks
-  where containers reach each other by name, host and none modes. 65 Gbit/s, same as Docker.
+  where containers reach each other by name, a container on several
+  networks at once, host and none modes. 65 Gbit/s, same as Docker.
 - **Compose.** `rustainer stack up` reads `compose.yaml`: services, networks,
   volumes, healthchecks, `depends_on`, multiple files merged.
 - **The Docker API.** `rustainer serve` answers the Docker Engine API, so
