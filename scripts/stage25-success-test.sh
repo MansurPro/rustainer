@@ -528,7 +528,29 @@ contains "each of them" "$(D run --rm --network none --init --cpuset-cpus 0 "$IM
 check "and a plain run is given no warnings" "$(D run --rm --network none "$IMG" echo quiet 2>&1)" "quiet"
 
 echo
-echo "14. What is not there says so"
+echo "14. Limits, changed while it runs"
+if D run -d --name limited --network none --memory 64m "$IMG" sleep 300 >/dev/null 2>&1 \
+    && [ "$(D exec limited cat /sys/fs/cgroup/memory.max 2>/dev/null)" = 67108864 ]; then
+    D update --memory 128m --cpus 0.5 limited >/dev/null 2>&1
+    check "docker update raises the memory limit of a running container" \
+        "$(D exec limited cat /sys/fs/cgroup/memory.max 2>&1)" "134217728"
+    check "and sets a CPU limit it did not start with" "$(D exec limited cat /sys/fs/cgroup/cpu.max 2>&1)" "50000 100000"
+    D update --pids-limit 32 limited >/dev/null 2>&1
+    check "and a pids limit" "$(D exec limited cat /sys/fs/cgroup/pids.max 2>&1)" "32"
+    D stop -t 1 limited >/dev/null 2>&1; D start limited >/dev/null 2>&1
+    check "the new limits are the ones it starts with next time" \
+        "$(D exec limited cat /sys/fs/cgroup/memory.max 2>&1)" "134217728"
+    contains "a restart policy is taken, and said to be for the next start" \
+        "$(D update --restart always limited 2>&1)" "next start"
+    contains "an update that asks for nothing this engine changes is refused" \
+        "$(D update --cpu-shares 512 limited 2>&1)" "none of those"
+else
+    skip "docker update: this user's containers have no cgroup to set limits in"
+fi
+D rm -f limited >/dev/null 2>&1
+
+echo
+echo "15. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D plugin ls 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \

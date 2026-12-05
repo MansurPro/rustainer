@@ -207,6 +207,27 @@ enum Command {
     Cp(cp::CpArgs),
     /// Give a container that is not running another name.
     Rename { id: String, name: String },
+    /// Change a container's limits, or how it is restarted.
+    ///
+    /// A limit takes effect at once on a running container and is kept
+    /// for the next start. A restart policy is kept for the next
+    /// start: the supervisor of a running container has already read
+    /// the one it will follow.
+    Update {
+        id: String,
+        /// The most memory it may use: `512m`, `2g`.
+        #[arg(long)]
+        memory: Option<String>,
+        /// The most CPUs it may use: `1.5`.
+        #[arg(long)]
+        cpus: Option<f64>,
+        /// The most tasks it may have.
+        #[arg(long)]
+        pids_limit: Option<u64>,
+        /// `no`, `always`, `unless-stopped`, `on-failure[:N]`.
+        #[arg(long)]
+        restart: Option<String>,
+    },
     /// Show what a container has added, changed and deleted.
     Diff { id: String },
     /// List the processes running in a container.
@@ -1571,6 +1592,63 @@ fn real_main() -> Result<ExitCode> {
         Command::Cp(a) => cp::cmd_cp(&paths, cli_root.as_deref(), a),
         Command::Export(a) => cp::cmd_export(&paths, a),
         Command::Rename { id, name } => cmd_rename(&paths, &id, &name),
+        Command::Update {
+            id,
+            memory,
+            cpus,
+            pids_limit,
+            restart,
+        } => {
+            use rustainer_core::state::Status;
+            let mut cfg =
+                Config::load(&paths, &id).with_context(|| format!("no such container: {id}"))?;
+            let memory = memory
+                .as_deref()
+                .map(parse_size)
+                .transpose()
+                .context("--memory")?;
+            if cpus.is_some_and(|c| c <= 0.0) {
+                bail!("--cpus must be more than zero");
+            }
+            if memory.is_none() && cpus.is_none() && pids_limit.is_none() && restart.is_none() {
+                bail!("nothing to update: give --memory, --cpus, --pids-limit or --restart");
+            }
+            let limits = rustainer_core::cgroup::Limits {
+                memory,
+                cpus,
+                pids: pids_limit,
+                all_controllers: false,
+            };
+            // The running container first: if the kernel will not
+            // have a limit, it is not written down as though it had.
+            let running = State::load(&paths, &id)
+                .ok()
+                .filter(|s| s.observed_status() == Status::Running)
+                .and_then(|s| s.init_pid);
+            if let Some(pid) = running.filter(|_| limits.any()) {
+                rustainer_core::cgroup::update(pid, &id, &limits)
+                    .with_context(|| format!("updating {id}"))?;
+            }
+            cfg.memory = memory.or(cfg.memory);
+            cfg.cpus = cpus.or(cfg.cpus);
+            cfg.pids = pids_limit.or(cfg.pids);
+            if let Some(policy) = &restart {
+                let (p, max) = supervise::RestartPolicy::parse(policy)
+                    .map_err(|e| anyhow::anyhow!("--restart: {e}"))?;
+                cfg.restart = p;
+                cfg.restart_max = max;
+                if running.is_some() {
+                    eprintln!(
+                        "rustainer: the restart policy is recorded for the next start; \
+                         the running container keeps the one it was started with"
+                    );
+                }
+            }
+            cfg.store(&paths)?;
+            rustainer_core::events::record(&paths, "update", &id, serde_json::json!({}));
+            println!("{id}");
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Diff { id } => cp::cmd_diff(&paths, &id),
         Command::Top { id } => {
             let Some(top) = rustainer_api::container_top(&paths, &id) else {

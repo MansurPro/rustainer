@@ -582,6 +582,41 @@ fn freezer(init: i32, id: &str) -> std::io::Result<PathBuf> {
     Ok(dir.join("cgroup.freeze"))
 }
 
+/// Change the limits of a container that is already running, by
+/// writing them where the kernel reads them. A limit of a kind the
+/// container started without needs its controller switched on in the
+/// parent first, which is tried; where that cannot be done the error
+/// says which controller and where.
+pub fn update(init: i32, id: &str, limits: &Limits) -> Result<(), Error> {
+    let file = freezer(init, id).map_err(|source| Error::Write {
+        file: format!("the cgroup of {id}"),
+        source,
+    })?;
+    let dir = file.parent().map(Path::to_path_buf).unwrap_or_default();
+    if let Some(parent) = dir.parent() {
+        for c in limits.controllers() {
+            if !subtree_has(parent, c) {
+                let _ = write_file(&parent.join("cgroup.subtree_control"), &format!("+{c}"));
+            }
+        }
+    }
+    let path =
+        std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| Error::Write {
+            file: dir.display().to_string(),
+            source: std::io::Error::other("nul in a cgroup path"),
+        })?;
+    let fd = crate::sys::open_path_dir(&path).map_err(|e| Error::Write {
+        file: dir.display().to_string(),
+        source: std::io::Error::from(e),
+    })?;
+    Cgroup {
+        dir,
+        fd,
+        oom_kill_at_start: 0,
+    }
+    .apply(limits)
+}
+
 /// Freeze or thaw every process of container `id`.
 pub fn freeze(init: i32, id: &str, on: bool) -> std::io::Result<()> {
     write_file(&freezer(init, id)?, if on { "1" } else { "0" })

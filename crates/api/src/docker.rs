@@ -705,6 +705,67 @@ impl Server {
                     fail(stream, 404, &format!("No such container: {id}"))
                 }
             }
+            ("POST", ["containers", id, "update"]) => {
+                if !self.paths.dir(id).exists() {
+                    return Some(fail(stream, 404, &format!("No such container: {id}")));
+                }
+                let want: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                let mut args: Vec<String> = vec!["update".into()];
+                if let Some(m) = want["Memory"].as_u64().filter(|m| *m > 0) {
+                    args.extend(["--memory".into(), m.to_string()]);
+                }
+                // CPUs come as billionths of one, or as a quota and a period.
+                let cpus = want["NanoCpus"]
+                    .as_u64()
+                    .filter(|n| *n > 0)
+                    .map(|n| n as f64 / 1e9)
+                    .or_else(|| {
+                        let quota = want["CpuQuota"].as_i64().filter(|q| *q > 0)?;
+                        let period = want["CpuPeriod"]
+                            .as_i64()
+                            .filter(|p| *p > 0)
+                            .unwrap_or(100_000);
+                        Some(quota as f64 / period as f64)
+                    });
+                if let Some(c) = cpus {
+                    args.extend(["--cpus".into(), c.to_string()]);
+                }
+                if let Some(p) = want["PidsLimit"].as_i64().filter(|p| *p > 0) {
+                    args.extend(["--pids-limit".into(), p.to_string()]);
+                }
+                match want["RestartPolicy"]["Name"].as_str().unwrap_or("") {
+                    "" => {}
+                    "on-failure" => {
+                        let policy = match want["RestartPolicy"]["MaximumRetryCount"].as_u64() {
+                            Some(n) if n > 0 => format!("on-failure:{n}"),
+                            _ => "on-failure".to_owned(),
+                        };
+                        args.extend(["--restart".into(), policy]);
+                    }
+                    name => args.extend(["--restart".into(), name.to_owned()]),
+                }
+                if args.len() == 1 {
+                    return Some(fail(
+                        stream,
+                        400,
+                        "rustainer updates a container's memory, CPUs, pids limit and restart policy; \
+                         none of those was asked for",
+                    ));
+                }
+                args.push((*id).to_owned());
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                let (code, _, err) = self.capture(&args);
+                let said = String::from_utf8_lossy(&err);
+                match code {
+                    // What it said and still did is a warning.
+                    0 => ok(
+                        stream,
+                        200,
+                        &json!({ "Warnings": said.lines().filter(|l| !l.trim().is_empty()).collect::<Vec<_>>() }),
+                    ),
+                    _ => fail(stream, 409, &said),
+                }
+            }
             ("POST", ["containers", id, "pause"]) => self.docker_simple(stream, id, &["pause", id]),
             ("POST", ["containers", id, "unpause"]) => {
                 self.docker_simple(stream, id, &["unpause", id])
