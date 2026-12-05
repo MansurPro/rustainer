@@ -523,8 +523,28 @@ check "and with -a removes it" "$(D volume ls --format '{{.Name}}' 2>&1 | grep -
 D network create prunenet >/dev/null 2>&1
 D network prune -f >/dev/null 2>&1
 check "docker network prune removes a network nothing is on" "$(D network ls --format '{{.Name}}' 2>&1 | grep -c prunenet)" "0"
+D run --name oldone --network none --label keep=no "$IMG" true >/dev/null 2>&1
+D run --name plainone --network none "$IMG" true >/dev/null 2>&1
+D container prune -f --filter until=1h >/dev/null 2>&1
+check "container prune --filter until= leaves what is newer than that" \
+    "$(D ps -a --format '{{.Names}}' 2>&1 | grep -cE '^(oldone|plainone)$')" "2"
+D container prune -f --filter label=keep=no >/dev/null 2>&1
+check "--filter label= removes only what carries the label" \
+    "$(D ps -a --format '{{.Names}}' 2>&1 | grep -E '^(oldone|plainone)$' | tr '\n' ' ')" "plainone "
+# Times are kept to the second, so "older than a second" takes two.
+sleep 2.1
+D container prune -f --filter until=1s >/dev/null 2>&1
+check "and until= removes what is older" "$(D ps -a --format '{{.Names}}' 2>&1 | grep -c '^plainone$')" "0"
+contains "a time that is not one is refused" "$(D container prune -f --filter until=soon 2>&1)" "not a time"
+D create --name holds --network none -v /held "$IMG" true >/dev/null 2>&1
+D start holds >/dev/null 2>&1; sleep 0.5
+D volume prune -f >/dev/null 2>&1
+check "volume prune leaves an unnamed volume its container still has" "$(D volume ls -q 2>&1 | grep -c '^[0-9a-f]\{64\}$')" "1"
+D rm -f holds >/dev/null 2>&1
+D volume prune -f >/dev/null 2>&1
+check "and removes it once nothing has it" "$(D volume ls -q 2>&1 | grep -c '^[0-9a-f]\{64\}$')" "0"
 contains "a prune with a filter this engine does not apply is refused" \
-    "$(D container prune -f --filter until=1h 2>&1)" "invalid filter"
+    "$(D volume prune -f --filter until=1h 2>&1)" "invalid filter"
 D rm -f staying >/dev/null 2>&1
 
 echo

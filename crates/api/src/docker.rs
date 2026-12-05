@@ -402,6 +402,34 @@ fn unix_of(time: &str) -> u64 {
     u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).unwrap_or(0)
 }
 
+/// The moment an `until` filter names, in seconds since 1970: a time
+/// (`2024-05-01T10:00:00`, or seconds), or how long ago (`36h`,
+/// `1h30m`). `None` for anything else, which is refused.
+fn until_of(value: &str, now: u64) -> Option<u64> {
+    if let Ok(at) = value.parse::<u64>() {
+        return Some(at);
+    }
+    if value.contains('-') {
+        return Some(unix_of(value)).filter(|at| *at > 0);
+    }
+    let (mut ago, mut digits) = (0u64, String::new());
+    for c in value.chars() {
+        let unit = match c {
+            '0'..='9' => {
+                digits.push(c);
+                continue;
+            }
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            _ => return None,
+        };
+        ago = ago.checked_add(digits.parse::<u64>().ok()?.checked_mul(unit)?)?;
+        digits.clear();
+    }
+    digits.is_empty().then(|| now.saturating_sub(ago))
+}
+
 /// `user:password` from the `X-Registry-Auth` a client sends: base64 of
 /// a JSON document with both, or an identity token this does not speak.
 fn registry_auth(req: &http::Request) -> Option<String> {
@@ -1809,8 +1837,8 @@ impl Server {
         // `-v /data`, a destination and nothing else: a volume nobody
         // named, made for this container and removed with it when that
         // is asked for. Given a name here, it is a volume like any other.
-        // ponytail: an image's own VOLUME lines are not given one - their
-        // data stays in the container's layer; add when someone needs it.
+        // (An image's own VOLUME lines are the engine's to see to: it
+        // keeps their data beside the container.)
         let taken: Vec<String> = spec["HostConfig"]["Binds"]
             .as_array()
             .into_iter()
@@ -2764,13 +2792,27 @@ impl Server {
         // Filters this does not apply are refused: a prune that ignored
         // one would remove more than was asked for.
         let known: &[&str] = match what {
-            "images" => &["dangling"],
-            "volumes" => &["all"],
-            _ => &[],
+            "images" => &["dangling", "until", "label"],
+            "volumes" => &["all", "label"],
+            _ => &["until", "label"],
         };
         if let Some(bad) = wanted.keys().find(|k| !known.contains(&k.as_str())) {
             return fail(stream, 400, &format!("invalid filter '{bad}'"));
         }
+        // Only what was made before a moment, and only what carries
+        // every label asked for.
+        let now = rustainer_core::state::now();
+        let mut before = u64::MAX;
+        for v in wanted.get("until").into_iter().flatten() {
+            match until_of(v, now) {
+                Some(at) => before = before.min(at),
+                None => return fail(stream, 400, &format!("not a time or a duration: {v}")),
+            }
+        }
+        let labels: Vec<String> = wanted.get("label").cloned().unwrap_or_default();
+        let asked = |item: &Value, created: u64| {
+            created < before && labels.iter().all(|l| has_label(&item["Labels"], l))
+        };
         let yes = |key: &str| {
             wanted
                 .get(key)
@@ -2785,7 +2827,11 @@ impl Server {
         match what {
             "containers" => {
                 for c in self.docker_ps(true) {
-                    if c["State"] == "running" || c["State"] == "paused" {
+                    if matches!(
+                        c["State"].as_str(),
+                        Some("running" | "paused" | "restarting")
+                    ) || !asked(&c, c["Created"].as_u64().unwrap_or(0))
+                    {
                         continue;
                     }
                     let name = c["Names"][0]
@@ -2824,10 +2870,18 @@ impl Server {
                         .iter()
                         .filter_map(|(_, note)| note["Image"].as_str().map(str::to_owned))
                         .collect();
+                    let listed = self.docker_images();
                     for (key, _) in store.list().unwrap_or_default() {
                         let Some(name) = store.name_of(&key) else {
                             continue;
                         };
+                        if !listed
+                            .iter()
+                            .find(|i| i["RepoTags"][0] == name.as_str())
+                            .is_some_and(|i| asked(i, i["Created"].as_u64().unwrap_or(0)))
+                        {
+                            continue;
+                        }
                         let Some(image) = store.local(&name) else {
                             continue;
                         };
@@ -2853,12 +2907,18 @@ impl Server {
                 )
             }
             "volumes" => {
-                // Without `--all`, only volumes nobody named - and those
-                // live and die with their container here.
-                if yes("all") {
+                // Without `--all`, only volumes nobody named: the ones
+                // made for a `-v /path`, which have an id for a name.
+                // The engine refuses any a container still has.
+                {
                     for v in self.docker_volumes() {
                         let name = v["Name"].as_str().unwrap_or("").to_owned();
-                        if self.capture(&["volume", "rm", &name]).0 == 0 {
+                        let unnamed =
+                            name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit());
+                        if (yes("all") || unnamed)
+                            && asked(&v, 0)
+                            && self.capture(&["volume", "rm", &name]).0 == 0
+                        {
                             self.set_labels("volume", &name, &Value::Null);
                             gone.push(name);
                         }
@@ -2874,7 +2934,10 @@ impl Server {
                 for n in self.docker_networks() {
                     let name = n["Name"].as_str().unwrap_or("").to_owned();
                     // The engine refuses one a container is still on.
+                    // When a network was made is not kept: all of them
+                    // are older than any moment asked about.
                     if !matches!(name.as_str(), "bridge" | "host" | "none")
+                        && asked(&n, 0)
                         && self.capture(&["network", "rm", &name]).0 == 0
                     {
                         self.set_labels("network", &name, &Value::Null);
@@ -3719,6 +3782,12 @@ mod tests {
 
     #[test]
     fn times_and_patterns() {
+        assert_eq!(until_of("90", 1000), Some(90));
+        assert_eq!(until_of("1h30m", 10_000), Some(10_000 - 5400));
+        assert_eq!(until_of("10s", 5), Some(0));
+        assert_eq!(until_of("1970-01-02T00:00:00", 0), Some(86400));
+        assert_eq!(until_of("soon", 0), None);
+        assert_eq!(until_of("5x", 0), None);
         assert_eq!(unix_of("1970-01-02T00:00:01Z"), 86401);
         assert_eq!(
             rfc3339(unix_of("2024-02-29T23:59:58Z")),
