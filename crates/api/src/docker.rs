@@ -3842,13 +3842,26 @@ impl Server {
     fn docker_image_inspect(&self, name: &str) -> Option<Value> {
         let store = Store::new(Store::default_root());
         let image = store.local(name)?;
-        let created = store
+        let doc = store
             .config_json(name)
             .and_then(|c| serde_json::from_slice::<Value>(&c).ok())
-            .and_then(|c| c["created"].as_str().map(unix_of))
+            .unwrap_or(Value::Null);
+        let created = doc["created"]
+            .as_str()
+            .map(unix_of)
             .filter(|at| *at > 0)
             .or_else(|| store.tagged_at(name))
             .unwrap_or(0);
+        // The image's own record of how to run it is already in the
+        // shape a client asks for: labels, health check, ports, all of it.
+        let mut config = Some(doc["config"].clone())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        config["Env"] = json!(image.env);
+        config["Cmd"] = json!(image.cmd);
+        config["Entrypoint"] = json!(image.entrypoint);
+        config["WorkingDir"] = json!(image.working_dir.unwrap_or_default());
+        config["User"] = json!(image.user.unwrap_or_default());
         let size = self
             .docker_images()
             .iter()
@@ -3861,12 +3874,8 @@ impl Server {
             "Created": rfc3339(created),
             "Metadata": { "LastTagTime": rfc3339(created) },
             "Os": "linux",
-            "Architecture": arch(),
-            "Config": {
-                "Env": image.env, "Cmd": image.cmd, "Entrypoint": image.entrypoint,
-                "WorkingDir": image.working_dir.unwrap_or_default(),
-                "User": image.user.unwrap_or_default(),
-            },
+            "Architecture": doc["architecture"].as_str().unwrap_or(arch()),
+            "Config": config,
             "RootFS": { "Type": "layers", "Layers": image.diff_ids },
             "Size": size,
         }))

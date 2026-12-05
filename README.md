@@ -60,7 +60,7 @@ Or from source: `cargo build --release` (Rust 1.89+, Linux, cgroup v2).
 - **Rootless.** With sub-id ranges like Docker's rootless mode - or with a
   single user id and nothing installed, which Docker cannot do.
 - **Builds Dockerfiles.** Multi-stage, layer cache, stages built in parallel,
-  `RUN --mount=type=cache|secret|ssh|bind`, `.dockerignore`, a build cache
+  `RUN --mount=type=cache|secret|ssh|bind`, here-documents, `.dockerignore`, a build cache
   that travels through a registry.
 - **Networking.** Bridge with NAT, published ports, user-defined networks
   where containers reach each other by name, a container on several
@@ -1090,6 +1090,16 @@ inside `WORKDIR`, a directory source gives its contents, `package*.json`
 matches every file it names, and what `.dockerignore` lists (with `!`
 exceptions) stays out. `WORKDIR` is relative to the one before and makes
 the directory if the image has none.
+
+Here-documents: `RUN <<EOT` runs what follows as a script, `RUN cat
+<<EOT > file` hands it to the command the way a shell does, and `COPY
+<<name /dest/` writes it as a file of that name. A script that names its
+own interpreter with `#!` is refused, and `$NAME` inside a `COPY`
+here-document is left as written. A file that declares `ARG TARGETARCH`,
+`TARGETPLATFORM`, `BUILDPLATFORM` and the rest is given them without
+anyone passing them, and `FROM --platform=$BUILDPLATFORM` is taken where
+it names the platform the build is for - a stage for some other machine
+is refused rather than quietly built for this one.
 
 The rest of the language: `COPY --chown=app:app --chmod=755` (names are
 looked up in the image being built), `ADD` of a local `.tar`/`.tar.gz`

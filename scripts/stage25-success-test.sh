@@ -238,6 +238,18 @@ EOF
     check "and is not in the image" \
         "$(D run --rm --network none bksecret:1 sh -c 'cat /run/secrets/token 2>/dev/null | grep -c kept' 2>/dev/null)" "0"
     check "nor left on this server" "$(ls "${TMPDIR:-/tmp}" | grep -c rustainer-buildkit)" "0"
+    printf 'FROM %s\nLABEL from-file=yes\nHEALTHCHECK --interval=7s CMD true\nRUN <<EOT\necho from-a-here-document > /h\nEOT\n' "$IMG" > "$SCRATCH/ctx/Dockerfile"
+    timeout -s KILL 120 "$DOCKER" build --network none --label from-flag=yes -t bklabel:1 "$SCRATCH/ctx" >/dev/null 2>&1
+    check "docker build --label labels the image, beside the file's own" \
+        "$(D image inspect -f '{{index .Config.Labels "from-flag"}} {{index .Config.Labels "from-file"}}' bklabel:1 2>&1)" "yes yes"
+    contains "docker image inspect shows the health check an image carries" \
+        "$(D image inspect -f '{{json .Config.Healthcheck.Test}}' bklabel:1 2>&1)" '"true"]'
+    check "a here-document in the Dockerfile is run" "$(D run --rm --network none bklabel:1 cat /h 2>/dev/null)" "from-a-here-document"
+    contains "an output this builder cannot write is refused, not skipped" \
+        "$(timeout -s KILL 120 "$DOCKER" build --network none --output "type=local,dest=$SCRATCH/out" "$SCRATCH/ctx" 2>&1)" "is not implemented"
+    check "and nothing is written" "$(ls "$SCRATCH/out" 2>/dev/null | wc -l | tr -d ' ')" "0"
+    contains "so is a build option it cannot honour" \
+        "$(timeout -s KILL 120 "$DOCKER" build --network none --add-host a:1.2.3.4 -t bkopt:1 "$SCRATCH/ctx" 2>&1)" "does not implement --add-host"
     # For another platform: the image is that platform's, kept beside
     # this machine's and not in place of them. Nothing is run and
     # nothing pulled, so this holds with no emulator and no registry.

@@ -763,6 +763,41 @@ else
 fi
 
 echo
+echo "7f. Here-documents, and the platform a build is for"
+H="$SCRATCH/heredoc"; mkdir -p "$H"
+case "$(uname -m)" in x86_64) ARCH_NAME=amd64 ;; aarch64) ARCH_NAME=arm64 ;; *) ARCH_NAME=$(uname -m) ;; esac
+cat > "$H/Dockerfile" <<EOF
+FROM --platform=\$BUILDPLATFORM $IMG AS first
+ARG TARGETARCH
+ARG TARGETPLATFORM
+RUN <<EOT
+echo "one" > /script
+# a comment in the script, not in this file
+echo "for \$TARGETARCH" >> /script
+EOT
+RUN cat <<EOT > /redirected
+taken as input
+EOT
+COPY <<app.conf <<-other.conf /etc/app/
+[section]
+key=value
+app.conf
+	tabs taken off
+	other.conf
+RUN echo "\$TARGETPLATFORM" > /platform
+CMD ["cat", "/script", "/redirected", "/etc/app/app.conf", "/etc/app/other.conf", "/platform"]
+EOF
+OUT=$(timeout 600 "$B" build --network none --label built-by=stage21 -t heredoc:1 "$H" 2>&1); RC=$?
+check "a Dockerfile with here-documents builds" "$RC" "0"
+check "RUN with one alone runs it as a script, comments and all; with a command it is that command's input; COPY writes them as files; and the platform it is for is known" \
+    "$(mrun heredoc:1 | tr '\n' '|')" "one|for $ARCH_NAME|taken as input|[section]|key=value|tabs taken off|linux/$ARCH_NAME|"
+contains "build --label labels the image" \
+    "$(cat "$RUSTAINER_IMAGE_ROOT"/images/*/config.json 2>/dev/null | tr -d ' \n')" '"built-by":"stage21"'
+printf 'FROM --platform=linux/s390x %s\nRUN true\n' "$IMG" > "$H/Dockerfile"
+refuses "a stage asked to be for another machine is refused, not built for this one" "is not implemented" \
+    timeout 600 "$B" build --network none -t heredoc:2 "$H"
+
+echo
 echo "8. The built image is an ordinary image"
 contains "images lists it" "$("$B" images)" "demo_1"
 timeout 60 "$B" rmi demo:3 >/dev/null 2>&1 \

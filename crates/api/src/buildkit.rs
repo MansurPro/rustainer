@@ -748,6 +748,17 @@ fn run_frontend(
         })?),
         _ => None,
     };
+    // Asked for and not done is said, not skipped: a step that needed
+    // the host name or the memory would fail for no reason given.
+    for (key, flag) in [
+        ("add-hosts", "--add-host"),
+        ("shm-size", "--shm-size"),
+        ("ulimit", "--ulimit"),
+    ] {
+        if option(key).is_some_and(|v| !v.is_empty()) {
+            return Err(format!("rustainer's builder does not implement {flag}"));
+        }
+    }
     // One platform a build: this machine's unless another is named.
     let platform = option("platform").filter(|p| !p.is_empty());
     if platform.is_some_and(|p| p.contains(',')) {
@@ -953,6 +964,9 @@ fn run_frontend(
         if let Some(arg) = k.strip_prefix("build-arg:") {
             cmd.arg("--build-arg").arg(format!("{arg}={v}"));
         }
+        if let Some(label) = k.strip_prefix("label:") {
+            cmd.arg("--label").arg(format!("{label}={v}"));
+        }
     }
     if let Some(t) = option("target").filter(|t| !t.is_empty()) {
         cmd.arg("--target").arg(t);
@@ -1143,6 +1157,31 @@ fn call(engine: &Engine, headers: &Headers, stream: &mut Stream) -> io::Result<(
         }
         "/moby.buildkit.v1.Control/Solve" => {
             let reference = string_of(&request, 1);
+            // What is to be done with the result. This builder makes
+            // images and puts them in the store; a result to be written
+            // out as files or an archive would be built, named after
+            // nothing, and never written - so it is refused.
+            let mut outputs = vec![string_of(&request, 3)];
+            for (f, v) in &request {
+                if let (13, Field::Bytes(exporter)) = (f, v)
+                    && let Some(exporter) = fields(exporter)
+                {
+                    outputs.push(string_of(&exporter, 1));
+                }
+            }
+            if let Some(kind) = outputs
+                .iter()
+                .find(|o| matches!(o.as_str(), "local" | "tar" | "oci"))
+            {
+                return refuse(
+                    stream,
+                    UNIMPLEMENTED,
+                    &format!(
+                        "rustainer's builder makes images: --output type={kind} is not \
+                         implemented (build the image, then `docker save` or `docker cp`)"
+                    ),
+                );
+            }
             let build = build_for(&reference);
             // The name is an attribute of the exporter: in the list of
             // exporters, or in the single one older clients send.
