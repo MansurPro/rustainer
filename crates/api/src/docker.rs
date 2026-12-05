@@ -1317,9 +1317,11 @@ impl Server {
                 };
                 // Asked for and not there is a refusal, not a bridge
                 // that is quietly something else.
+                // An overlay is taken: with one machine in the swarm,
+                // the network that spans it is a bridge.
                 if let Some(d) = spec["Driver"]
                     .as_str()
-                    .filter(|d| !matches!(*d, "" | "bridge"))
+                    .filter(|d| !matches!(*d, "" | "bridge" | "overlay"))
                 {
                     return Some(fail(
                         stream,
