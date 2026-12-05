@@ -415,6 +415,11 @@ struct RunArgs {
     #[arg(long = "sysctl", value_name = "NAME=VALUE")]
     sysctls: Vec<String>,
 
+    /// How readily the kernel kills this container when memory runs
+    /// out: -1000 (never) to 1000 (first). Lowering it needs root.
+    #[arg(long, value_name = "N", allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-1000..=1000))]
+    oom_score_adj: Option<i32>,
+
     /// Hostname inside the container's UTS namespace.
     #[arg(long, default_value = "container")]
     hostname: String,
@@ -742,6 +747,7 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
                 RunArgs {
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
+                    oom_score_adj: None,
                     detach: true,
                     name: Some(id.clone()),
                     network: "bridge".into(),
@@ -821,6 +827,7 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
                 RunArgs {
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
+                    oom_score_adj: None,
                     detach: true,
                     privileged: true,
                     name: Some(KUBE.into()),
@@ -2234,6 +2241,7 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             .or(image_stop_signal.as_ref())
             .map(|s| parse_signal(s))
             .transpose()?,
+        oom_score_adj: args.oom_score_adj,
         sysctls,
         rlimits,
         bridge,
@@ -4187,6 +4195,7 @@ fn stack_run(paths: &Paths, st: &stack::Stack, args: &StackRunArgs) -> Result<Ex
     let run = RunArgs {
         network_alias: Vec::new(),
         extra_network: Vec::new(),
+        oom_score_adj: None,
         name: Some(id.clone()),
         detach: false,
         network: shared_with(st, svc.network.as_ref()).unwrap_or_else(|| "bridge".into()),
@@ -4440,6 +4449,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
             let args = RunArgs {
                 network_alias: Vec::new(),
                 extra_network: Vec::new(),
+                oom_score_adj: None,
                 rootfs: None,
                 pull: false,
                 detach: true,
@@ -6714,6 +6724,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 let run = RunArgs {
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
+                    oom_score_adj: None,
                     name: Some(step_id.clone()),
                     layer: built.layers.clone(),
                     network: network.clone(),

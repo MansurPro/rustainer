@@ -217,6 +217,10 @@ pub struct Config {
     /// image's `STOPSIGNAL`, or `--stop-signal`.
     #[serde(default)]
     pub stop_signal: Option<i32>,
+    /// `--oom-score-adj`: how readily the kernel kills it when memory
+    /// runs out, from -1000 (never) to 1000 (first).
+    #[serde(default)]
+    pub oom_score_adj: Option<i32>,
     /// `--sysctl`: `(name, value)`, the name dotted as `sysctl` prints it.
     #[serde(default)]
     pub sysctls: Vec<(String, String)>,
@@ -642,7 +646,7 @@ impl Config {
             }
             sysctls.push((name.replace('.', "/"), value.clone()));
         }
-        let plan = plan.with_settings(&sysctls, &self.rlimits)?;
+        let plan = plan.with_settings(&sysctls, &self.rlimits, self.oom_score_adj)?;
         Ok(Some(if self.privileged {
             plan.privileged()
         } else {
@@ -1954,6 +1958,7 @@ mod tests {
             join_net: None,
             join_ipc: None,
             stop_signal: None,
+            oom_score_adj: None,
             sysctls: Vec::new(),
             rlimits: Vec::new(),
             bridge: false,

@@ -697,6 +697,22 @@ check "docker start -a shows what the container prints now, not what it printed 
     "$(timeout -s KILL 30 "$DOCKER" start -a twice 2>/dev/null | grep -c said-once)" "1"
 check "and docker logs still has both runs" "$(D logs twice 2>/dev/null | grep -c said-once)" "2"
 D rm -f twice >/dev/null 2>&1
+# A container made with a stop timeout of its own, as Compose makes one
+# for `stop_grace_period`: a stop that names no time waits that long.
+D run -d --name patient --network none --stop-timeout 4 "$IMG" sh -c 'trap "" TERM; sleep 300' >/dev/null 2>&1
+sleep 0.5
+T0=$(date +%s); D stop patient >/dev/null 2>&1; T1=$(date +%s)
+check "docker stop with no time waits as long as the container was promised" \
+    "$([ $((T1 - T0)) -ge 3 ] && [ $((T1 - T0)) -le 8 ] && echo waited || echo "$((T1 - T0))s")" "waited"
+check "docker inspect reports that time" "$(D inspect -f '{{.Config.StopTimeout}}' patient 2>&1)" "4"
+D rm -f patient >/dev/null 2>&1
+if [ "$(id -u)" = 0 ] && [ -w /proc/self/oom_score_adj ] && (echo -17 > /proc/self/oom_score_adj) 2>/dev/null; then
+    echo 0 > /proc/self/oom_score_adj 2>/dev/null
+    check "--oom-score-adj sets how readily the container is killed for memory" \
+        "$(D run --rm --network none --oom-score-adj -500 "$IMG" cat /proc/self/oom_score_adj 2>&1)" "-500"
+else
+    skip "--oom-score-adj: lowering a score is not this user's to do"
+fi
 D create -i --name fedlater --network none "$IMG" cat >/dev/null 2>&1
 check "docker start -ai gives a created container its input" \
     "$(echo typed-in | timeout -s KILL 30 "$DOCKER" start -ai fedlater 2>/dev/null)" "typed-in"
