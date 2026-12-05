@@ -570,12 +570,23 @@ impl Config {
                 _ => PathBuf::from("/etc"),
             };
             for (name, target) in [("resolv.conf", "etc/resolv.conf"), ("hosts", "etc/hosts")] {
-                if let Ok(text) = std::fs::read(from.join(name)) {
+                if let Ok(mut text) = std::fs::read(from.join(name)) {
+                    // The names it was given go in beside the host's.
+                    if name == "hosts" {
+                        for (peer, ip) in &self.peers {
+                            text.extend_from_slice(format!("{ip}\t{peer}\n").as_bytes());
+                        }
+                    }
                     let copy = state_dir.join(name);
                     std::fs::write(&copy, text)?;
                     binds.push((copy, target));
                 }
             }
+        } else if !self.peers.is_empty() {
+            // No network at all, and still names it was told: a
+            // container with only loopback can have a service on it,
+            // and `--add-host` is how it is given a name.
+            binds.push((self.write_hosts(state_dir)?, "etc/hosts"));
         }
 
         // Built against the CHILD's privileges, not ours: when we are

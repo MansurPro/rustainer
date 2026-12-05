@@ -64,7 +64,7 @@ fn send(stream: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::i
     };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nApi-Version: {API_VERSION}\r\nServer: rustainer\r\n\
-         Builder-Version: 1\r\n\
+         Builder-Version: 1\r\nOstype: linux\r\n\
          Content-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
@@ -384,6 +384,9 @@ fn mounts_of(note: Option<&Value>) -> Value {
         }
     }
     for m in host["Mounts"].as_array().into_iter().flatten() {
+        if m["Type"] == "tmpfs" {
+            continue;
+        }
         if let (Some(src), Some(dst)) = (m["Source"].as_str(), m["Target"].as_str()) {
             add(src, dst, m["ReadOnly"] != true);
         }
@@ -1366,7 +1369,141 @@ impl Server {
         let long: String = b.iter().map(|x| format!("{x:02x}")).collect();
         spec["Id"] = json!(long);
         std::fs::write(self.note_path(&id), spec.to_string())?;
-        ok(stream, 201, &json!({ "Id": long, "Warnings": [] }))
+        ok(
+            stream,
+            201,
+            &json!({ "Id": long, "Warnings": Self::unsupported(&spec) }),
+        )
+    }
+
+    /// What a container was asked to have that this engine cannot give
+    /// it: said back as warnings, which the client prints. Ignoring a
+    /// setting in silence leaves a person believing it took effect.
+    fn unsupported(spec: &Value) -> Vec<String> {
+        let host = &spec["HostConfig"];
+        let set = |v: &Value| match v {
+            Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => n.as_f64().is_some_and(|x| x != 0.0),
+            Value::String(s) => !s.is_empty(),
+            Value::Array(a) => !a.is_empty(),
+            Value::Object(o) => !o.is_empty(),
+        };
+        let mut out = Vec::new();
+        for (key, flag, instead) in [
+            (
+                "Dns",
+                "--dns",
+                "the container uses this machine's resolvers",
+            ),
+            (
+                "DnsSearch",
+                "--dns-search",
+                "the container uses this machine's search domains",
+            ),
+            (
+                "DnsOptions",
+                "--dns-option",
+                "the container uses this machine's resolver options",
+            ),
+            ("Init", "--init", "the command runs as PID 1 itself"),
+            (
+                "GroupAdd",
+                "--group-add",
+                "the user has only its own groups",
+            ),
+            (
+                "CpusetCpus",
+                "--cpuset-cpus",
+                "the container may run on any CPU",
+            ),
+            (
+                "CpusetMems",
+                "--cpuset-mems",
+                "the container may use any memory node",
+            ),
+            (
+                "CpuShares",
+                "--cpu-shares",
+                "the container has the default CPU weight",
+            ),
+            (
+                "MemoryReservation",
+                "--memory-reservation",
+                "no soft limit is set",
+            ),
+            (
+                "OomKillDisable",
+                "--oom-kill-disable",
+                "the container can be killed for memory",
+            ),
+            (
+                "OomScoreAdj",
+                "--oom-score-adj",
+                "the default score is kept",
+            ),
+            ("Links", "--link", "use a network both containers are on"),
+            ("VolumesFrom", "--volumes-from", "name the volumes with -v"),
+            (
+                "CgroupParent",
+                "--cgroup-parent",
+                "the engine chooses the cgroup",
+            ),
+            (
+                "UsernsMode",
+                "--userns",
+                "the engine chooses the user namespace",
+            ),
+            (
+                "StorageOpt",
+                "--storage-opt",
+                "the writable layer has no size limit",
+            ),
+        ] {
+            if set(&host[key]) {
+                out.push(format!("rustainer does not implement {flag}: {instead}"));
+            }
+        }
+        if host["LogConfig"]["Type"]
+            .as_str()
+            .is_some_and(|t| !matches!(t, "" | "json-file" | "local"))
+        {
+            out.push(format!(
+                "rustainer has one log driver, its own files: --log-driver {} is not used",
+                host["LogConfig"]["Type"].as_str().unwrap_or("")
+            ));
+        }
+        for (key, flag) in [("PidMode", "--pid"), ("UTSMode", "--uts")] {
+            if host[key]
+                .as_str()
+                .is_some_and(|m| !matches!(m, "" | "host" | "private"))
+            {
+                out.push(format!(
+                    "rustainer does not implement {flag} {}: the container has its own",
+                    host[key].as_str().unwrap_or("")
+                ));
+            }
+        }
+        if host["UTSMode"] == "host" {
+            out.push(
+                "rustainer does not implement --uts host: the container has its own hostname"
+                    .into(),
+            );
+        }
+        for o in host["SecurityOpt"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if !o.starts_with("seccomp=") && !o.starts_with("no-new-privileges") {
+                out.push(format!("rustainer does not implement --security-opt {o}"));
+            }
+        }
+        if set(&spec["MacAddress"]) {
+            out.push("rustainer does not implement --mac-address: the engine chooses one".into());
+        }
+        out
     }
 
     /// The note, as the arguments of the `run` it describes.
@@ -1432,6 +1569,10 @@ impl Server {
             flag("-v", b);
         }
         for m in host["Mounts"].as_array().into_iter().flatten() {
+            // A tmpfs has no source; it is made further down.
+            if m["Type"] == "tmpfs" {
+                continue;
+            }
             if let (Some(src), Some(dst)) = (m["Source"].as_str(), m["Target"].as_str()) {
                 let ro = if m["ReadOnly"] == true { ":ro" } else { "" };
                 flag("-v", format!("{src}:{dst}{ro}"));
@@ -1472,6 +1613,114 @@ impl Server {
         for c in strs(&host["CapDrop"]) {
             flag("--cap-drop", c);
         }
+        // The rest of what `docker run` can ask for that this engine
+        // has a flag of its own for. What it has none for is not
+        // dropped in silence: see `unsupported`.
+        for h in strs(&host["ExtraHosts"]) {
+            flag("--add-host", h);
+        }
+        for (path, options) in host["Tmpfs"].as_object().into_iter().flatten() {
+            match options.as_str().filter(|o| !o.is_empty()) {
+                Some(o) => flag("--tmpfs", format!("{path}:{o}")),
+                None => flag("--tmpfs", path.clone()),
+            }
+        }
+        for m in host["Mounts"].as_array().into_iter().flatten() {
+            if let (Some("tmpfs"), Some(target)) = (m["Type"].as_str(), m["Target"].as_str()) {
+                match m["TmpfsOptions"]["SizeBytes"].as_u64().filter(|n| *n > 0) {
+                    Some(size) => flag("--tmpfs", format!("{target}:size={size}")),
+                    None => flag("--tmpfs", target.to_owned()),
+                }
+            }
+        }
+        for u in host["Ulimits"].as_array().into_iter().flatten() {
+            if let (Some(name), Some(soft), Some(hard)) =
+                (u["Name"].as_str(), u["Soft"].as_i64(), u["Hard"].as_i64())
+            {
+                flag("--ulimit", format!("{name}={soft}:{hard}"));
+            }
+        }
+        for (k, v) in host["Sysctls"].as_object().into_iter().flatten() {
+            if let Some(v) = v.as_str() {
+                flag("--sysctl", format!("{k}={v}"));
+            }
+        }
+        if let Some(n) = host["ShmSize"].as_u64().filter(|n| *n > 0) {
+            flag("--shm-size", n.to_string());
+        }
+        if host["PidMode"] == "host" {
+            flag("--pid", "host".into());
+        }
+        if let Some(ipc) = host["IpcMode"]
+            .as_str()
+            .filter(|m| *m == "host" || m.starts_with("container:"))
+        {
+            flag("--ipc", ipc.to_owned());
+        }
+        for o in strs(&host["SecurityOpt"]) {
+            if o.starts_with("seccomp=") {
+                flag("--security-opt", o);
+            }
+        }
+        for d in host["Devices"].as_array().into_iter().flatten() {
+            if let Some(on_host) = d["PathOnHost"].as_str() {
+                match d["PathInContainer"]
+                    .as_str()
+                    .filter(|p| !p.is_empty() && *p != on_host)
+                {
+                    Some(inside) => flag("--device", format!("{on_host}:{inside}")),
+                    None => flag("--device", on_host.to_owned()),
+                }
+            }
+        }
+        if host["DeviceRequests"].as_array().is_some_and(|r| {
+            r.iter()
+                .any(|d| d["Capabilities"].to_string().contains("gpu"))
+        }) {
+            flag("--gpus", "all".into());
+        }
+        if let Some(sig) = spec["StopSignal"].as_str().filter(|s| !s.is_empty()) {
+            flag("--stop-signal", sig.to_owned());
+        }
+        // A health check: `NONE`, a shell command, or an argv - which
+        // is said to a shell here, each word quoted.
+        let test = strs(&spec["Healthcheck"]["Test"]);
+        let mut no_healthcheck = false;
+        match test.split_first() {
+            Some((kind, _)) if kind == "NONE" => no_healthcheck = true,
+            Some((kind, rest)) if kind == "CMD-SHELL" && !rest.is_empty() => {
+                flag("--health-cmd", rest.join(" "));
+            }
+            Some((kind, rest)) if kind == "CMD" && !rest.is_empty() => {
+                let quoted: Vec<String> = rest
+                    .iter()
+                    .map(|w| format!("'{}'", w.replace('\'', "'\\''")))
+                    .collect();
+                flag("--health-cmd", quoted.join(" "));
+            }
+            _ => {}
+        }
+        if !test.is_empty() && test[0] != "NONE" {
+            // Docker's are nanoseconds; this engine counts in seconds.
+            if let Some(ns) = spec["Healthcheck"]["Interval"].as_u64().filter(|n| *n > 0) {
+                flag("--health-interval", (ns / 1_000_000_000).max(1).to_string());
+            }
+            if let Some(n) = spec["Healthcheck"]["Retries"].as_u64().filter(|n| *n > 0) {
+                flag("--health-retries", n.to_string());
+            }
+        }
+        for end in spec["NetworkingConfig"]["EndpointsConfig"]
+            .as_object()
+            .into_iter()
+            .flat_map(|o| o.values())
+        {
+            if let Some(ip) = end["IPAMConfig"]["IPv4Address"]
+                .as_str()
+                .filter(|i| !i.is_empty())
+            {
+                flag("--ip", ip.to_owned());
+            }
+        }
         let mut command = strs(&spec["Cmd"]);
         let entry = strs(&spec["Entrypoint"]);
         if let Some((first, rest)) = entry.split_first() {
@@ -1480,6 +1729,9 @@ impl Server {
         }
         if host["Privileged"] == true {
             a.push("--privileged".into());
+        }
+        if no_healthcheck {
+            a.push("--no-healthcheck".into());
         }
         if host["ReadonlyRootfs"] == true {
             a.push("--read-only".into());
