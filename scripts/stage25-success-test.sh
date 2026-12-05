@@ -499,7 +499,36 @@ contains "a prune with a filter this engine does not apply is refused" \
 D rm -f staying >/dev/null 2>&1
 
 echo
-echo "13. What is not there says so"
+echo "13. What docker run asks for is done, or said not to be"
+RN() { D run --rm --network none "$@" 2>/dev/null; }
+contains "--add-host adds the name" "$(RN --add-host extra:10.9.8.7 "$IMG" cat /etc/hosts)" "10.9.8.7"
+check "--tmpfs mounts one" "$(RN --tmpfs /scratch:size=8m "$IMG" sh -c 'df /scratch | tail -1 | cut -d" " -f1')" "tmpfs"
+check "--mount type=tmpfs does too" "$(RN --mount type=tmpfs,target=/mt "$IMG" sh -c 'grep -c " /mt tmpfs" /proc/mounts')" "1"
+check "--ulimit sets the limit" "$(RN --ulimit nofile=64:64 "$IMG" sh -c 'ulimit -n')" "64"
+check "--sysctl sets the setting" \
+    "$(RN --sysctl net.ipv4.ip_unprivileged_port_start=7 "$IMG" cat /proc/sys/net/ipv4/ip_unprivileged_port_start)" "7"
+check "--shm-size sizes /dev/shm" "$(RN --shm-size 8m "$IMG" sh -c 'df -k /dev/shm | tail -1 | tr -s " " | cut -d" " -f2')" "8192"
+# The host's process tree is the real root's to share: in a user
+# namespace of one id, its /proc cannot be mounted.
+if [ "$(awk '{print $3}' /proc/self/uid_map)" = 4294967295 ]; then
+    check "--pid host shares the host's processes" \
+        "$(RN --pid host "$IMG" sh -c '[ "$(cat /proc/1/comm)" != sh ] && echo shared')" "shared"
+else
+    skip "--pid host: not this user's to share"
+fi
+check "--device gives the device, under the name asked for" \
+    "$(RN --device /dev/null:/dev/mynull "$IMG" sh -c 'test -c /dev/mynull && echo there')" "there"
+D run -d --name checked --network none --health-cmd true --health-interval 1s "$IMG" sleep 300 >/dev/null 2>&1
+for _ in $(seq 10); do "$B" ps 2>/dev/null | grep -q 'checked.*healthy' && break; sleep 1; done
+contains "--health-cmd is run, and its verdict shown" "$("$B" ps 2>&1 | grep checked)" "healthy"
+D rm -f checked >/dev/null 2>&1
+contains "an option this engine has no way to honour is said so, not dropped" \
+    "$(D run --rm --network none --dns 9.9.9.9 "$IMG" true 2>&1)" "does not implement --dns"
+contains "each of them" "$(D run --rm --network none --init --cpuset-cpus 0 "$IMG" true 2>&1 | tr '\n' ' ')" "--cpuset-cpus"
+check "and a plain run is given no warnings" "$(D run --rm --network none "$IMG" echo quiet 2>&1)" "quiet"
+
+echo
+echo "14. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D plugin ls 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \
