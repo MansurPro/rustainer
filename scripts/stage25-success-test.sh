@@ -686,6 +686,12 @@ D start looping >/dev/null 2>&1
 check "starting it then is not an error, and not a second copy" \
     "$? $(ps -eo args 2>/dev/null | grep -c '[s]upervise looping$')" "0 1"
 D rm -f looping >/dev/null 2>&1
+D run -d --name writer --network none "$IMG" sh -c 'head -c 300000 /dev/zero > /big; sleep 300' >/dev/null 2>&1
+sleep 0.5
+check "docker ps -s says how much a container has written" \
+    "$(D ps -s --filter name=writer --format '{{.Size}}' 2>&1 | grep -c '^300kB')" "1"
+check "and docker inspect -s the same in bytes" "$(D inspect -s -f '{{.SizeRw}}' writer 2>&1)" "300000"
+D rm -f writer >/dev/null 2>&1
 D create -i --name fedlater --network none "$IMG" cat >/dev/null 2>&1
 check "docker start -ai gives a created container its input" \
     "$(echo typed-in | timeout -s KILL 30 "$DOCKER" start -ai fedlater 2>/dev/null)" "typed-in"

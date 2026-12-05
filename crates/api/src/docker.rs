@@ -860,6 +860,15 @@ impl Server {
                             l.sort_by_key(|c| std::cmp::Reverse(c["Created"].as_u64()));
                             l.truncate(n);
                         }
+                        // `-s`: asked for, because it is a walk of files.
+                        if truthy(req.param("size")) {
+                            for c in &mut l {
+                                let name = c["Names"][0].as_str().unwrap_or("").to_owned();
+                                let (rw, root) = self.sizes(name.trim_start_matches('/'));
+                                c["SizeRw"] = json!(rw);
+                                c["SizeRootFs"] = json!(root);
+                            }
+                        }
                         ok(stream, 200, &Value::Array(l))
                     }
                     Err(e) => fail(stream, 400, &e),
@@ -1041,7 +1050,14 @@ impl Server {
                 self.docker_follow(stream, req, id, follow)
             }
             ("GET", ["containers", id, "json"]) => match self.docker_inspect(id) {
-                Some(v) => ok(stream, 200, &v),
+                Some(mut v) => {
+                    if truthy(req.param("size")) {
+                        let (rw, root) = self.sizes(id);
+                        v["SizeRw"] = json!(rw);
+                        v["SizeRootFs"] = json!(root);
+                    }
+                    ok(stream, 200, &v)
+                }
                 None => fail(stream, 404, &format!("No such container: {id}")),
             },
             ("DELETE", ["containers", id]) => self.docker_rm(stream, req, id),
@@ -2787,6 +2803,29 @@ impl Server {
             out["Config"]["Healthcheck"] = h;
         }
         Some(out)
+    }
+
+    /// What a container has written, and that with its image under it,
+    /// in bytes.
+    // ponytail: the image's part is its layers as they were pulled,
+    // compressed - the store does not keep what they unpack to.
+    fn sizes(&self, id: &str) -> (u64, u64) {
+        let written = Config::load(&self.paths, id)
+            .ok()
+            .and_then(|c| c.overlay_dir)
+            .map_or(0, |d| {
+                crate::du(
+                    &std::path::Path::new(&d).join("upper"),
+                    &mut crate::DU_BUDGET.clone(),
+                )
+            });
+        let image = self
+            .read_note(id)
+            .and_then(|n| n["Image"].as_str().map(str::to_owned))
+            .and_then(|i| self.docker_image_inspect(&i))
+            .and_then(|i| i["Size"].as_u64())
+            .unwrap_or(0);
+        (written, written + image)
     }
 
     /// The health check's latest verdict, for a container that has one:
