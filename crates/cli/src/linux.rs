@@ -4856,6 +4856,11 @@ fn cmd_health_watch(
     let mut failures = 0u64;
     let mut state = "starting";
     let _ = std::fs::write(&file, "starting");
+    // The one run of the container this watches. A container removed
+    // and made again under the same name inside one interval looks,
+    // by its directory, like the same container - and its first failed
+    // probe would then be reported as a healthy one turned unhealthy.
+    let mut watched = None;
     loop {
         // The container's directory going away is the signal to stop.
         // Nothing has to tell this process anything: `rm` deletes the
@@ -4865,7 +4870,12 @@ fn cmd_health_watch(
             return Ok(ExitCode::SUCCESS);
         }
         match State::load(paths, id) {
-            Ok(st) if matches!(st.observed_status(), Status::Running | Status::Created) => {}
+            Ok(st) if matches!(st.observed_status(), Status::Running | Status::Created) => {
+                // Another run has its own watcher, and the file is its.
+                if *watched.get_or_insert(st.init_pid) != st.init_pid {
+                    return Ok(ExitCode::SUCCESS);
+                }
+            }
             _ => {
                 let _ = std::fs::remove_file(&file);
                 return Ok(ExitCode::SUCCESS);

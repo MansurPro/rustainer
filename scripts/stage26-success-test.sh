@@ -251,6 +251,42 @@ TIERS down -t 1 >/dev/null 2>&1
 check "docker compose down removes both networks" "$(D network ls --format '{{.Name}}' 2>&1 | grep -c tiers_)" "0"
 
 echo
+echo "4c. Waiting for a service to be well"
+# depends_on with a condition: Compose starts the second service only
+# once the first one's health check has passed, which it learns by
+# inspecting it.
+mkdir -p "$SCRATCH/well"
+cat > "$SCRATCH/well/compose.yaml" <<EOF
+services:
+  db:
+    image: $IMG
+    command: sh -c 'sleep 3; touch /ready; sleep 300'
+    healthcheck:
+      test: ["CMD", "test", "-f", "/ready"]
+      interval: 1s
+      retries: 30
+  web:
+    image: $IMG
+    command: sleep 300
+    depends_on:
+      db:
+        condition: service_healthy
+EOF
+WELL() { (cd "$SCRATCH/well" && timeout -s KILL 120 "$DOCKER" compose "$@"); }
+WELL_OUT=$(WELL up -d 2>&1); RC=$?
+check "docker compose up waits for a service_healthy dependency" "$RC" "0"
+contains "and says the dependency is healthy" "$WELL_OUT" "Healthy"
+contains "docker compose ps shows the verdict" "$(WELL ps --format '{{.Service}} {{.Status}}' 2>&1 | grep '^db')" "(healthy)"
+WELL down -t 1 >/dev/null 2>&1
+WELL up -d --wait >/dev/null 2>&1
+check "docker compose up --wait returns once everything is running and well" "$?" "0"
+WELL down -t 1 >/dev/null 2>&1
+WELL create >/dev/null 2>&1
+WELL down -t 1 >/dev/null 2>&1
+check "docker compose down removes what was created and never started" \
+    "$(D ps -a -q --filter label=com.docker.compose.project=well 2>&1 | wc -l | tr -d ' ')" "0"
+
+echo
 echo "5. Down"
 COMPOSE stop -t 1 >/dev/null 2>&1
 check "docker compose stop stops everything" "$(COMPOSE ps -q 2>&1 | wc -l | tr -d ' ')" "0"

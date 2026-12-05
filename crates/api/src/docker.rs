@@ -361,6 +361,60 @@ fn name_matches(name: &str, want: &str) -> bool {
 
 const BY_LABEL: Test = ("label", |i, v| has_label(&i["Labels"], v));
 
+/// `a*b` against a name: `*` is any run of characters, nothing else is
+/// special. What `images --filter reference=` is given.
+fn glob(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => pattern == name,
+        Some((head, rest)) => name.strip_prefix(head).is_some_and(|tail| {
+            (0..=tail.len()).any(|i| tail.is_char_boundary(i) && glob(rest, &tail[i..]))
+        }),
+    }
+}
+
+/// An image's name without its tag or digest.
+fn repository(name: &str) -> &str {
+    let name = name.split('@').next().unwrap_or(name);
+    match name.rsplit_once(':') {
+        Some((repo, tag)) if !tag.contains('/') => repo,
+        _ => name,
+    }
+}
+
+/// Seconds since 1970 for a time written `2024-05-01T10:20:30...`, or 0.
+fn unix_of(time: &str) -> u64 {
+    let n = |r: std::ops::Range<usize>| time.get(r).and_then(|t| t.parse::<i64>().ok());
+    let (Some(y), Some(m), Some(d)) = (n(0..4), n(5..7), n(8..10)) else {
+        return 0;
+    };
+    let (h, mi, sec) = (
+        n(11..13).unwrap_or(0),
+        n(14..16).unwrap_or(0),
+        n(17..19).unwrap_or(0),
+    );
+    // Days-from-civil, the inverse of what `rfc3339` does.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    u64::try_from(days * 86400 + h * 3600 + mi * 60 + sec).unwrap_or(0)
+}
+
+/// `user:password` from the `X-Registry-Auth` a client sends: base64 of
+/// a JSON document with both, or an identity token this does not speak.
+fn registry_auth(req: &http::Request) -> Option<String> {
+    let doc = unbase64(
+        &req.header("x-registry-auth")?
+            .replace('-', "+")
+            .replace('_', "/"),
+    )?;
+    let a: Value = serde_json::from_slice(&doc).ok()?;
+    let user = a["username"].as_str().filter(|u| !u.is_empty())?;
+    Some(format!("{user}:{}", a["password"].as_str().unwrap_or("")))
+}
+
 /// What a note asked to have mounted, as Docker lists mounts. A source
 /// that is not a path is a volume's name.
 fn mounts_of(note: Option<&Value>) -> Value {
@@ -680,6 +734,30 @@ impl Server {
                             c["Id"].as_str().is_some_and(|i| i.starts_with(v))
                         }),
                         ("status", |c, v| c["State"] == *v),
+                        ("health", |c, v| c["Health"]["Status"] == *v),
+                        ("ancestor", |c, v| {
+                            let image = c["Image"].as_str().unwrap_or("");
+                            image == v || repository(image) == v
+                        }),
+                        ("network", |c, v| {
+                            c["NetworkSettings"]["Networks"].get(v).is_some()
+                        }),
+                        ("volume", |c, v| {
+                            c["Mounts"].as_array().into_iter().flatten().any(|m| {
+                                m["Name"] == *v || m["Destination"] == *v || m["Source"] == *v
+                            })
+                        }),
+                        ("exited", |c, v| {
+                            c["State"] == "exited" && c["Status"] == format!("Exited ({v})")
+                        }),
+                        ("publish", |c, v| {
+                            let port = v.split('/').next().and_then(|p| p.parse::<u64>().ok());
+                            port.is_some()
+                                && c["Ports"].as_array().into_iter().flatten().any(|p| {
+                                    p["PublicPort"].as_u64() == port
+                                        || p["PrivatePort"].as_u64() == port
+                                })
+                        }),
                     ],
                 );
                 match listed {
@@ -689,6 +767,13 @@ impl Server {
             }
             ("POST", ["containers", "create"]) => self.docker_create(stream, req),
             ("POST", ["containers", id, "start"]) => self.docker_start(stream, id),
+            // Created and never started: already stopped, which is not
+            // an error - a client tidying up goes on to remove it.
+            ("POST", ["containers", id, "stop"])
+                if State::load(&self.paths, id).is_err() && self.read_note(id).is_some() =>
+            {
+                empty(stream, 304)
+            }
             ("POST", ["containers", id, "stop"]) => {
                 let t = req.param("t").unwrap_or_else(|| "10".into());
                 self.docker_simple(stream, id, &["stop", "--time", &t, id])
@@ -948,7 +1033,25 @@ impl Server {
                     _ => fail(stream, 409, &String::from_utf8_lossy(&err)),
                 }
             }
-            ("GET", ["images", "json"]) => ok(stream, 200, &Value::Array(self.docker_images())),
+            ("GET", ["images", "json"]) => {
+                let listed = keep(
+                    self.docker_images(),
+                    &filters(req),
+                    &[
+                        BY_LABEL,
+                        // Every image here has a name, so none dangles.
+                        ("dangling", |_, v| v == "false" || v == "0"),
+                        ("reference", |i, v| {
+                            let name = i["RepoTags"][0].as_str().unwrap_or("");
+                            glob(v, name) || glob(v, repository(name))
+                        }),
+                    ],
+                );
+                match listed {
+                    Ok(l) => ok(stream, 200, &Value::Array(l)),
+                    Err(e) => fail(stream, 400, &e),
+                }
+            }
             ("POST", ["images", "create"]) => self.docker_pull(stream, req),
             ("POST", ["images", "prune"]) => self.docker_prune(stream, req, "images"),
             ("POST", ["containers", "prune"]) => self.docker_prune(stream, req, "containers"),
@@ -1076,6 +1179,11 @@ impl Server {
                         }),
                         ("driver", |n, v| n["Driver"] == *v),
                         ("scope", |n, v| n["Scope"] == *v),
+                        ("type", |n, v| {
+                            let builtin =
+                                matches!(n["Name"].as_str(), Some("bridge" | "host" | "none"));
+                            builtin == (v == "builtin")
+                        }),
                     ],
                 );
                 match listed {
@@ -1167,9 +1275,22 @@ impl Server {
                 }
             }
             ("GET", ["volumes"]) => {
+                let mut f = filters(req);
+                let mut volumes = self.docker_volumes();
+                // Dangling: no container, running or not, mounts it.
+                if let Some(want) = f.remove("dangling") {
+                    let want = want.iter().any(|v| v == "true" || v == "1");
+                    let used: Vec<Value> = self
+                        .docker_ps(true)
+                        .iter()
+                        .flat_map(|c| c["Mounts"].as_array().cloned().unwrap_or_default())
+                        .map(|m| m["Name"].clone())
+                        .collect();
+                    volumes.retain(|v| used.contains(&v["Name"]) != want);
+                }
                 let listed = keep(
-                    self.docker_volumes(),
-                    &filters(req),
+                    volumes,
+                    &f,
                     &[
                         BY_LABEL,
                         ("name", |n, v| {
@@ -1245,9 +1366,18 @@ impl Server {
 
     /// Run the CLI and collect what it said.
     fn capture(&self, args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
+        self.capture_as(None, args)
+    }
+
+    /// `capture`, signed in to the registry as `auth` - in the command's
+    /// environment, never on its command line.
+    fn capture_as(&self, auth: Option<String>, args: &[&str]) -> (i32, Vec<u8>, Vec<u8>) {
         let mut cmd = std::process::Command::new(&self.exe);
         if let Some(root) = &self.root_arg {
             cmd.arg("--root").arg(root);
+        }
+        if let Some(auth) = auth {
+            cmd.env("RUSTAINER_REGISTRY_AUTH", auth);
         }
         match cmd.args(args).stdin(std::process::Stdio::null()).output() {
             Ok(o) => (o.status.code().unwrap_or(-1), o.stdout, o.stderr),
@@ -1389,8 +1519,14 @@ impl Server {
                 && st
                     .init_pid
                     .is_some_and(|p| rustainer_core::cgroup::frozen(p, id));
+            let health = self.health(id).filter(|_| running);
             let status = if paused {
                 "Up (Paused)".to_owned()
+            } else if let Some(h) = &health {
+                match h.as_str() {
+                    "starting" => "Up (health: starting)".to_owned(),
+                    h => format!("Up ({h})"),
+                }
             } else if running {
                 "Up".to_owned()
             } else {
@@ -1412,6 +1548,7 @@ impl Server {
                     _ => "exited",
                 },
                 "Status": status,
+                "Health": { "Status": health.as_deref().unwrap_or("none"), "FailingStreak": 0 },
                 "Ports": cfg.as_ref().map(|c| c.ports.iter().map(|p| json!({
                     "IP": "0.0.0.0", "PrivatePort": p.container_port,
                     "PublicPort": p.host_port, "Type": "tcp",
@@ -1428,6 +1565,7 @@ impl Server {
                     "Names": [format!("/{id}")], "Image": note["Image"],
                     "ImageID": "", "Command": "", "Created": note["CreatedAt"],
                     "State": "created", "Status": "Created", "Ports": [],
+                    "Health": { "Status": "none", "FailingStreak": 0 },
                     "Labels": labels_of(Some(&note)),
                     "Mounts": mounts_of(Some(&note)),
                     "NetworkSettings": { "Networks": networks_of(None, Some(&note)) },
@@ -2195,6 +2333,18 @@ impl Server {
             Some(_) if running => "running",
             Some(_) => "exited",
         };
+        let health = self.health(id);
+        // What was asked for, where a note has it; a check that came
+        // with the image is known here only by its verdicts.
+        let healthcheck = note
+            .as_ref()
+            .map(|n| n["Healthcheck"].clone())
+            .filter(|h| h["Test"].is_array())
+            .or_else(|| {
+                health
+                    .as_ref()
+                    .map(|_| json!({ "Test": ["CMD-SHELL", ""] }))
+            });
         let command = st.as_ref().map(|s| s.command.clone()).unwrap_or_default();
         let ip = cfg.as_ref().and_then(|c| c.ip.clone()).unwrap_or_default();
         let created = st
@@ -2206,7 +2356,7 @@ impl Server {
             .as_ref()
             .and_then(|n| n["Image"].as_str())
             .unwrap_or("");
-        Some(json!({
+        let mut out = json!({
             "Id": docker_id(id, note.as_ref()),
             "Name": format!("/{id}"),
             "Created": rfc3339(created),
@@ -2243,7 +2393,23 @@ impl Server {
                 "Networks": networks_of(cfg.as_ref(), note.as_ref()),
             },
             "Mounts": mounts_of(note.as_ref()),
-        }))
+        });
+        // Absent rather than empty when there is no check: a client
+        // waiting on health tells the two apart.
+        if let Some(h) = health.filter(|_| running) {
+            out["State"]["Health"] = json!({ "Status": h, "FailingStreak": 0, "Log": [] });
+        }
+        if let Some(h) = healthcheck {
+            out["Config"]["Healthcheck"] = h;
+        }
+        Some(out)
+    }
+
+    /// The health check's latest verdict, for a container that has one:
+    /// the file the checker keeps beside the container.
+    fn health(&self, id: &str) -> Option<String> {
+        let h = std::fs::read_to_string(self.paths.dir(id).join("health")).ok()?;
+        Some(h.trim().to_owned()).filter(|h| !h.is_empty())
     }
 
     /// `docker push`: this engine's `push`, its progress sent a line at
@@ -2275,16 +2441,7 @@ impl Server {
                 &format!("An image does not exist locally with the tag: {reference}"),
             );
         }
-        // `X-Registry-Auth`: base64 of a JSON document with a username
-        // and a password, or an identity token this does not speak.
-        let auth = req
-            .header("x-registry-auth")
-            .and_then(|h| unbase64(&h.replace('-', "+").replace('_', "/")))
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-            .and_then(|a| {
-                let user = a["username"].as_str().filter(|u| !u.is_empty())?;
-                Some(format!("{user}:{}", a["password"].as_str().unwrap_or("")))
-            });
+        let auth = registry_auth(req);
         let mut cmd = Command::new(&self.exe);
         if let Some(root) = &self.root_arg {
             cmd.arg("--root").arg(root);
@@ -3133,6 +3290,7 @@ impl Server {
     }
 
     fn docker_images(&self) -> Vec<Value> {
+        let store = Store::new(Store::default_root());
         self.images()
             .as_array()
             .into_iter()
@@ -3143,24 +3301,29 @@ impl Server {
                     "Id": i["digest"],
                     "RepoTags": [name],
                     "RepoDigests": [],
-                    "Created": 0,
+                    "Created": unix_of(i["created"].as_str().unwrap_or("")),
                     "Size": i["size"].as_u64().unwrap_or(0),
                     "SharedSize": -1,
                     "Containers": -1,
-                    "Labels": {},
+                    "Labels": store.labels(name),
                 })
             })
             .collect()
     }
 
     fn docker_image_inspect(&self, name: &str) -> Option<Value> {
-        let image = Store::new(Store::default_root()).local(name)?;
+        let store = Store::new(Store::default_root());
+        let image = store.local(name)?;
+        let created = store
+            .config_json(name)
+            .and_then(|c| serde_json::from_slice::<Value>(&c).ok())
+            .and_then(|c| c["created"].as_str().map(unix_of))
+            .unwrap_or(0);
         Some(json!({
             "Id": image.digest,
             "RepoTags": [name],
             "RepoDigests": [],
-            // Not kept by the store; a client parses this as a time.
-            "Created": rfc3339(0),
+            "Created": rfc3339(created),
             "Os": "linux",
             "Architecture": arch(),
             "Config": {
@@ -3229,7 +3392,7 @@ impl Server {
         if !is_name(&reference) {
             return fail(stream, 400, &format!("not a valid reference: {reference}"));
         }
-        let (code, _, err) = self.capture(&["pull", &reference]);
+        let (code, _, err) = self.capture_as(registry_auth(req), &["pull", &reference]);
         // One JSON object a line, which is what a client reads as
         // progress - the last of them being the verdict.
         let body = match code {
@@ -3253,6 +3416,20 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn times_and_patterns() {
+        assert_eq!(unix_of("1970-01-02T00:00:01Z"), 86401);
+        assert_eq!(
+            rfc3339(unix_of("2024-02-29T23:59:58Z")),
+            "2024-02-29T23:59:58Z"
+        );
+        assert_eq!(unix_of("not a time"), 0);
+        assert!(glob("alp*:3.*", "alpine:3.20") && glob("*", "") && glob("a", "a"));
+        assert!(!glob("alp*:4*", "alpine:3.20") && !glob("a", "ab"));
+        assert_eq!(repository("host:5000/a/b:1"), "host:5000/a/b");
+        assert_eq!(repository("host:5000/a/b"), "host:5000/a/b");
+    }
 
     #[test]
     fn a_create_request_becomes_the_run_it_describes() {

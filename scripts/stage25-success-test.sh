@@ -361,8 +361,13 @@ check "docker ps --filter name= finds by name" "$(D ps --filter name=lab2 --form
 D stop -t 1 plain >/dev/null 2>&1
 check "docker ps --filter status=exited finds the stopped one" \
     "$(D ps --filter status=exited --format '{{.Names}}' 2>&1)" "plain"
+check "--filter exited= finds it by its exit code" \
+    "$(D ps -a --filter exited=137 --format '{{.Names}}' 2>&1)" "plain"
+check "--filter ancestor= finds what was made from an image" \
+    "$(D ps --filter ancestor="$IMG" --format '{{.Names}}' 2>&1 | sort | tr '\n' ' ')" "lab1 lab2 "
+check "--filter network= what is on a network" "$(D ps -q --filter network=nosuchnet 2>&1 | wc -l | tr -d ' ')" "0"
 contains "a filter this engine does not know is refused, not ignored" \
-    "$(D ps --filter ancestor=alpine 2>&1)" "invalid filter"
+    "$(D ps --filter before=lab1 2>&1)" "invalid filter"
 contains "docker top lists what runs inside" "$(D top lab1 2>&1)" "sleep 300"
 sleep 0.5
 check "docker logs --tail gives the last lines only" "$(D logs --tail 1 lab1 2>&1)" "three"
@@ -378,12 +383,26 @@ D network create --label owner=stage25 labnet >/dev/null 2>&1
 D network create othernet >/dev/null 2>&1
 check "docker network ls --filter label= lists the labelled network" \
     "$(D network ls --filter label=owner=stage25 --format '{{.Name}}' 2>&1 | tr '\n' ' ')" "labnet "
+check "docker network ls --filter type=custom leaves out the built-in ones" \
+    "$(D network ls --filter type=custom --format '{{.Name}}' 2>&1 | sort | tr '\n' ' ')" "labnet othernet "
 D network rm labnet othernet >/dev/null 2>&1
 D volume create --label owner=stage25 labvol >/dev/null 2>&1
 D volume create othervol >/dev/null 2>&1
 check "and docker volume ls --filter label= the labelled volume" \
     "$(D volume ls --filter label=owner=stage25 --format '{{.Name}}' 2>&1 | tr '\n' ' ')" "labvol "
+D run -d --name holder --network none -v labvol:/data "$IMG" sleep 300 >/dev/null 2>&1
+check "docker volume ls --filter dangling=true lists what nothing mounts" \
+    "$(D volume ls --filter dangling=true --format '{{.Name}}' 2>&1 | tr '\n' ' ')" "othervol "
+check "docker ps --filter volume= finds what mounts one" "$(D ps --filter volume=labvol --format '{{.Names}}' 2>&1)" "holder"
+D rm -f holder >/dev/null 2>&1
 D volume rm labvol othervol >/dev/null 2>&1
+check "docker images --filter dangling=true lists nothing: every image here has a name" \
+    "$(D images -q --filter dangling=true 2>&1 | wc -l | tr -d ' ')" "0"
+contains "docker images --filter reference= keeps the names that match" \
+    "$(D images --filter 'reference=*alp*' --format '{{.Repository}}' 2>&1)" "alpine"
+check "and none that do not" "$(D images -q --filter 'reference=nosuch*' 2>&1 | wc -l | tr -d ' ')" "0"
+check "an image is listed with the day it was built, not 1970" \
+    "$(D images --filter 'reference=*alpine*' --format '{{.CreatedAt}}' 2>&1 | grep -c '^1970')" "0"
 
 echo
 echo "10. cp and pause"
@@ -521,6 +540,10 @@ check "--device gives the device, under the name asked for" \
 D run -d --name checked --network none --health-cmd true --health-interval 1s "$IMG" sleep 300 >/dev/null 2>&1
 for _ in $(seq 10); do "$B" ps 2>/dev/null | grep -q 'checked.*healthy' && break; sleep 1; done
 contains "--health-cmd is run, and its verdict shown" "$("$B" ps 2>&1 | grep checked)" "healthy"
+contains "docker ps shows it too" "$(D ps --filter name=checked --format '{{.Status}}' 2>&1)" "(healthy)"
+check "docker inspect reports the verdict" "$(D inspect -f '{{.State.Health.Status}}' checked 2>&1)" "healthy"
+check "and the check that was asked for" "$(D inspect -f '{{index .Config.Healthcheck.Test 1}}' checked 2>&1)" "true"
+check "docker ps --filter health= lists by verdict" "$(D ps --filter health=healthy --format '{{.Names}}' 2>&1)" "checked"
 D rm -f checked >/dev/null 2>&1
 contains "an option this engine has no way to honour is said so, not dropped" \
     "$(D run --rm --network none --dns 9.9.9.9 "$IMG" true 2>&1)" "does not implement --dns"

@@ -655,9 +655,12 @@ checks, by running the real `docker` CLI with no Docker daemon in
 sight. A created-but-not-started container is a note on disk until it
 is started, because this engine has one step where Docker has two.
 Containers carry labels and Docker's 64-digit ids (answering to the
-id, a prefix of it, or the name), and `ps`, `network ls`, `volume ls`
-and `events` take `--filter`; one this engine does not know is refused
-rather than ignored, because the next call may be a removal. `top`,
+id, a prefix of it, or the name), and `ps`, `images`, `network ls`,
+`volume ls` and `events` take `--filter`; one this engine does not know
+is refused rather than ignored, because the next call may be a removal.
+A health check and its verdict are reported the way Docker reports
+them, which is what Compose's `depends_on: condition: service_healthy`
+and `up --wait` read. `top`,
 `logs --tail` and `rename` (before a container is started) are there.
 That is what Docker's `docker compose` plugin needs, and stage 26 runs
 it unmodified: `up -d`, `ps`, `logs`, `exec`, `top`, `port`, `--scale`,
