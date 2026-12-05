@@ -238,6 +238,18 @@ EOF
     check "and is not in the image" \
         "$(D run --rm --network none bksecret:1 sh -c 'cat /run/secrets/token 2>/dev/null | grep -c kept' 2>/dev/null)" "0"
     check "nor left on this server" "$(ls "${TMPDIR:-/tmp}" | grep -c rustainer-buildkit)" "0"
+    printf 'FROM %s\nLABEL from-file=yes\nHEALTHCHECK --interval=7s CMD true\nRUN <<EOT\necho from-a-here-document > /h\nEOT\n' "$IMG" > "$SCRATCH/ctx/Dockerfile"
+    timeout -s KILL 120 "$DOCKER" build --network none --label from-flag=yes -t bklabel:1 "$SCRATCH/ctx" >/dev/null 2>&1
+    check "docker build --label labels the image, beside the file's own" \
+        "$(D image inspect -f '{{index .Config.Labels "from-flag"}} {{index .Config.Labels "from-file"}}' bklabel:1 2>&1)" "yes yes"
+    contains "docker image inspect shows the health check an image carries" \
+        "$(D image inspect -f '{{json .Config.Healthcheck.Test}}' bklabel:1 2>&1)" '"true"]'
+    check "a here-document in the Dockerfile is run" "$(D run --rm --network none bklabel:1 cat /h 2>/dev/null)" "from-a-here-document"
+    contains "an output this builder cannot write is refused, not skipped" \
+        "$(timeout -s KILL 120 "$DOCKER" build --network none --output "type=local,dest=$SCRATCH/out" "$SCRATCH/ctx" 2>&1)" "is not implemented"
+    check "and nothing is written" "$(ls "$SCRATCH/out" 2>/dev/null | wc -l | tr -d ' ')" "0"
+    contains "so is a build option it cannot honour" \
+        "$(timeout -s KILL 120 "$DOCKER" build --network none --add-host a:1.2.3.4 -t bkopt:1 "$SCRATCH/ctx" 2>&1)" "does not implement --add-host"
     # For another platform: the image is that platform's, kept beside
     # this machine's and not in place of them. Nothing is run and
     # nothing pulled, so this holds with no emulator and no registry.
@@ -697,6 +709,22 @@ check "docker start -a shows what the container prints now, not what it printed 
     "$(timeout -s KILL 30 "$DOCKER" start -a twice 2>/dev/null | grep -c said-once)" "1"
 check "and docker logs still has both runs" "$(D logs twice 2>/dev/null | grep -c said-once)" "2"
 D rm -f twice >/dev/null 2>&1
+# A container made with a stop timeout of its own, as Compose makes one
+# for `stop_grace_period`: a stop that names no time waits that long.
+D run -d --name patient --network none --stop-timeout 4 "$IMG" sh -c 'trap "" TERM; sleep 300' >/dev/null 2>&1
+sleep 0.5
+T0=$(date +%s); D stop patient >/dev/null 2>&1; T1=$(date +%s)
+check "docker stop with no time waits as long as the container was promised" \
+    "$([ $((T1 - T0)) -ge 3 ] && [ $((T1 - T0)) -le 8 ] && echo waited || echo "$((T1 - T0))s")" "waited"
+check "docker inspect reports that time" "$(D inspect -f '{{.Config.StopTimeout}}' patient 2>&1)" "4"
+D rm -f patient >/dev/null 2>&1
+if [ "$(id -u)" = 0 ] && [ -w /proc/self/oom_score_adj ] && (echo -17 > /proc/self/oom_score_adj) 2>/dev/null; then
+    echo 0 > /proc/self/oom_score_adj 2>/dev/null
+    check "--oom-score-adj sets how readily the container is killed for memory" \
+        "$(D run --rm --network none --oom-score-adj -500 "$IMG" cat /proc/self/oom_score_adj 2>&1)" "-500"
+else
+    skip "--oom-score-adj: lowering a score is not this user's to do"
+fi
 D create -i --name fedlater --network none "$IMG" cat >/dev/null 2>&1
 check "docker start -ai gives a created container its input" \
     "$(echo typed-in | timeout -s KILL 30 "$DOCKER" start -ai fedlater 2>/dev/null)" "typed-in"

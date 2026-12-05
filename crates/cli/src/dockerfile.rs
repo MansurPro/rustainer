@@ -58,6 +58,9 @@ pub enum Instruction {
         chmod: Option<String>,
         /// `ADD`, which unpacks a local tar archive where COPY copies it.
         unpack: bool,
+        /// Sources written in the file itself, as here-documents:
+        /// `(name, contents)`. Then `sources` are their names.
+        inline: Vec<(String, String)>,
     },
     /// The command that says whether the container is well, as an argv;
     /// empty for `HEALTHCHECK NONE`. Times in seconds.
@@ -79,19 +82,66 @@ pub enum Instruction {
     Expose(String),
     Label(String, String),
     Arg(String, Option<String>),
+    /// `FROM --platform=`: what the stage just begun was asked to be
+    /// for, as written - usually `$BUILDPLATFORM` or `$TARGETPLATFORM`.
+    Platform(String),
+}
+
+/// A here-document: the word that ends it, what it holds, and whether
+/// it was written `<<-`, which takes leading tabs off every line.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Heredoc {
+    pub word: String,
+    pub body: String,
+    pub strip_tabs: bool,
+}
+
+/// The here-documents a line opens, in order: each `<<WORD`, `<<-WORD`
+/// or either with the word in quotes.
+fn heredoc_marks(line: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("<<") {
+        let before = &rest[..at];
+        let after = &rest[at + 2..];
+        rest = after;
+        // `<<<` is a here-string, which is the shell's business.
+        if before.ends_with('<') || after.starts_with('<') {
+            rest = after.trim_start_matches('<');
+            continue;
+        }
+        let (strip_tabs, after) = match after.strip_prefix('-') {
+            Some(a) => (true, a),
+            None => (false, after),
+        };
+        let after = after.trim_start_matches(['"', '\'']);
+        let word: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || "_.-".contains(*c))
+            .collect();
+        if !word.is_empty() {
+            out.push((word, strip_tabs));
+        }
+    }
+    out
 }
 
 /// One logical line: the instruction keyword and everything after it,
-/// with continuations joined and comments removed.
-fn logical_lines(text: &str) -> Vec<(usize, String)> {
+/// with continuations joined and comments removed - and, for the
+/// instructions that take them, the here-documents it opens, read from
+/// the lines that follow.
+fn logical_lines(text: &str) -> Vec<(usize, String, Vec<Heredoc>)> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut start_line = 0usize;
     let mut continuing = false;
+    let lines: Vec<&str> = text.lines().collect();
+    let mut n = 0;
 
-    for (n, raw) in text.lines().enumerate() {
-        let line = raw.trim_end();
+    while n < lines.len() {
+        let line = lines[n].trim_end();
         let trimmed = line.trim_start();
+        n += 1;
 
         // A comment is a comment even in the middle of a continuation,
         // and crucially does NOT end it. `RUN a \` / `# why` / `  && b`
@@ -104,7 +154,7 @@ fn logical_lines(text: &str) -> Vec<(usize, String)> {
             if trimmed.is_empty() {
                 continue;
             }
-            start_line = n + 1;
+            start_line = n;
             current.clear();
         }
         let (body, more) = match line.strip_suffix('\\') {
@@ -119,14 +169,60 @@ fn logical_lines(text: &str) -> Vec<(usize, String)> {
         }
         continuing = more;
         if !continuing && !current.trim().is_empty() {
-            out.push((start_line, current.clone()));
+            let keyword = current
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let mut docs = Vec::new();
+            if matches!(keyword.as_str(), "RUN" | "COPY" | "ADD") {
+                for (word, strip_tabs) in heredoc_marks(&current) {
+                    // Everything up to a line that is the word alone -
+                    // comments and blank lines included: it is not
+                    // this file's text any more, it is the document's.
+                    let mut body = String::new();
+                    while n < lines.len() {
+                        let raw = lines[n];
+                        n += 1;
+                        let ends = match strip_tabs {
+                            true => raw.trim_start_matches('\t'),
+                            false => raw,
+                        };
+                        if ends == word {
+                            break;
+                        }
+                        body.push_str(raw);
+                        body.push('\n');
+                    }
+                    docs.push(Heredoc {
+                        word,
+                        body,
+                        strip_tabs,
+                    });
+                }
+            }
+            out.push((start_line, current.clone(), docs));
             current.clear();
         }
     }
     if continuing && !current.trim().is_empty() {
-        out.push((start_line, current));
+        out.push((start_line, current, Vec::new()));
     }
     out
+}
+
+impl Heredoc {
+    /// What it holds, as the file or script it stands for.
+    fn text(&self) -> String {
+        match self.strip_tabs {
+            false => self.body.clone(),
+            true => self
+                .body
+                .lines()
+                .map(|l| format!("{}\n", l.trim_start_matches('\t')))
+                .collect(),
+        }
+    }
 }
 
 /// `["a", "b"]` if it is the exec form, `None` if it is the shell form,
@@ -238,7 +334,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
     // rest of the stage.
     let default_shell = || vec!["/bin/sh".to_owned(), "-c".to_owned()];
     let mut shell = default_shell();
-    for (line_no, line) in logical_lines(text) {
+    for (line_no, line, heredocs) in logical_lines(text) {
         let (word, rest) = match line.split_once(char::is_whitespace) {
             Some((w, r)) => (w, r.trim()),
             None => (line.as_str(), ""),
@@ -253,6 +349,14 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
 
         let instruction = match keyword.as_str() {
             "FROM" => {
+                let (flags, rest) = leading_flags(rest);
+                let mut platform = None;
+                for f in flags {
+                    match f.strip_prefix("--platform=") {
+                        Some(p) => platform = Some(p.to_owned()),
+                        None => bail!("{}: {f} is not a FROM option this engine knows", at()),
+                    }
+                }
                 let mut parts = rest.split_whitespace();
                 let image = parts
                     .next()
@@ -266,7 +370,11 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                     _ => bail!("{}: FROM takes an image, optionally `AS <name>`", at()),
                 };
                 shell = default_shell();
-                Instruction::From { image, alias }
+                out.push(Instruction::From { image, alias });
+                match platform {
+                    Some(p) => Instruction::Platform(p),
+                    None => continue,
+                }
             }
             "RUN" => {
                 let (flags, rest) = leading_flags(rest);
@@ -330,11 +438,47 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                 if rest.is_empty() {
                     bail!("{}: RUN needs a command", at());
                 }
+                // A here-document. Alone on the line it is the script;
+                // beside a command it is that command's input, and the
+                // shell that runs the line is handed it back whole, to
+                // read the way it reads any other.
+                let script = match heredocs.as_slice() {
+                    [] => None,
+                    [only]
+                        if rest
+                            .trim_start_matches("<<")
+                            .trim_start_matches('-')
+                            .trim_matches(['"', '\''])
+                            == only.word =>
+                    {
+                        let text = only.text();
+                        if text.starts_with("#!") {
+                            bail!(
+                                "{}: a here-document that names its own interpreter (#!) is not \
+                                 implemented; name the interpreter on the RUN line",
+                                at()
+                            );
+                        }
+                        Some(text)
+                    }
+                    docs => {
+                        let mut text = rest.to_owned();
+                        for d in docs {
+                            text.push('\n');
+                            text.push_str(&d.body);
+                            text.push_str(&d.word);
+                        }
+                        Some(text)
+                    }
+                };
                 // Shell form unless it is a list. The wrapping is the
                 // whole difference: `&&`, globs and redirection only work
                 // because a shell is there to do them.
                 Instruction::Run {
-                    argv: exec_form(rest)?.unwrap_or_else(|| wrap(rest)),
+                    argv: match script {
+                        Some(text) => wrap(&text),
+                        None => exec_form(rest)?.unwrap_or_else(|| wrap(rest)),
+                    },
                     caches,
                     network,
                     secrets,
@@ -362,6 +506,29 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                     Some(list) => list,
                     None => rest.split_whitespace().map(str::to_owned).collect(),
                 };
+                // A here-document is a source: a file of that name,
+                // holding what was written.
+                // ponytail: its text is taken as written - `$NAME` in
+                // it is not replaced. Do that when a Dockerfile needs it.
+                let inline: Vec<(String, String)> = heredocs
+                    .iter()
+                    .map(|d| (d.word.clone(), d.text()))
+                    .collect();
+                if !inline.is_empty() {
+                    if from.is_some() {
+                        bail!("{}: {keyword} --from takes no here-document", at());
+                    }
+                    let dest = words.pop();
+                    words.retain(|w| !w.starts_with("<<"));
+                    if !words.is_empty() {
+                        bail!(
+                            "{}: {keyword} takes here-documents or files, not both",
+                            at()
+                        );
+                    }
+                    words.extend(inline.iter().map(|(name, _)| name.clone()));
+                    words.extend(dest);
+                }
                 if words.len() < 2 {
                     bail!(
                         "{}: {keyword} needs at least a source and a destination",
@@ -376,6 +543,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                     chown,
                     chmod,
                     unpack: keyword == "ADD",
+                    inline,
                 }
             }
             "ENV" | "LABEL" => {
@@ -563,6 +731,44 @@ mod tests {
     }
 
     #[test]
+    fn here_documents_are_scripts_inputs_and_files() {
+        let d = parse(
+            "FROM a\nRUN <<EOT\necho one\n# not a comment\n\necho two\nEOT\n\
+             RUN cat <<-EOF > /f\n\tx\n\tEOF\n\
+             COPY <<conf.ini /etc/app/\n[a]\nb=1\nconf.ini\nRUN true\n",
+        )
+        .unwrap();
+        let argv = |i: &Instruction| match i {
+            Instruction::Run { argv, .. } => argv[2].clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(argv(&d[1]), "echo one\n# not a comment\n\necho two\n");
+        assert_eq!(argv(&d[2]), "cat <<-EOF > /f\n\tx\nEOF");
+        assert!(
+            matches!(&d[3], Instruction::Copy { sources, dest, inline, .. }
+            if sources == &["conf.ini"] && dest == "/etc/app/"
+                && inline == &[("conf.ini".to_owned(), "[a]\nb=1\n".to_owned())])
+        );
+        assert_eq!(argv(&d[4]), "true");
+        assert!(parse("FROM a\nRUN <<EOT\n#!/usr/bin/python\nEOT\n").is_err());
+        // `<<<` is the shell's here-string, and none of this.
+        assert_eq!(
+            argv(&parse("FROM a\nRUN cat <<<hi\n").unwrap()[1]),
+            "cat <<<hi"
+        );
+    }
+
+    #[test]
+    fn from_takes_a_platform() {
+        let d = parse("FROM --platform=$BUILDPLATFORM golang AS build\n").unwrap();
+        assert!(
+            matches!(&d[0], Instruction::From { image, alias } if image == "golang" && alias.as_deref() == Some("build"))
+        );
+        assert_eq!(d[1], Instruction::Platform("$BUILDPLATFORM".into()));
+        assert!(parse("FROM --pull golang\n").is_err());
+    }
+
+    #[test]
     fn copy_takes_several_sources_and_the_last_word_is_the_destination() {
         let d = parse("FROM a\nCOPY a.txt b.txt /dst/\n").unwrap();
         assert_eq!(
@@ -574,6 +780,7 @@ mod tests {
                 chown: None,
                 chmod: None,
                 unpack: false,
+                inline: Vec::new(),
             }
         );
     }

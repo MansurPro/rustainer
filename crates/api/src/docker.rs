@@ -884,7 +884,7 @@ impl Server {
                 empty(stream, 304)
             }
             ("POST", ["containers", id, "stop"]) => {
-                let t = req.param("t").unwrap_or_else(|| "10".into());
+                let t = self.stop_time(req, id);
                 self.docker_simple(stream, id, &["stop", "--time", &t, id])
             }
             ("POST", ["containers", id, "kill"]) => {
@@ -897,7 +897,8 @@ impl Server {
                 self.docker_simple(stream, id, &["kill", "--signal", &signal, id])
             }
             ("POST", ["containers", id, "restart"]) => {
-                self.docker_simple(stream, id, &["restart", id])
+                let t = self.stop_time(req, id);
+                self.docker_simple(stream, id, &["restart", "--time", &t, id])
             }
             ("POST", ["containers", id, "wait"]) => self.docker_wait(stream, id),
             ("POST", ["containers", id, "attach"]) => self.docker_attach(stream, req, id),
@@ -2017,11 +2018,6 @@ impl Server {
                 "--oom-kill-disable",
                 "the container can be killed for memory",
             ),
-            (
-                "OomScoreAdj",
-                "--oom-score-adj",
-                "the default score is kept",
-            ),
             ("Links", "--link", "use a network both containers are on"),
             ("VolumesFrom", "--volumes-from", "name the volumes with -v"),
             (
@@ -2273,6 +2269,9 @@ impl Server {
         }
         if let Some(n) = host["ShmSize"].as_u64().filter(|n| *n > 0) {
             flag("--shm-size", n.to_string());
+        }
+        if let Some(n) = host["OomScoreAdj"].as_i64().filter(|n| *n != 0) {
+            flag("--oom-score-adj", n.to_string());
         }
         if host["PidMode"] == "host" {
             flag("--pid", "host".into());
@@ -2805,6 +2804,7 @@ impl Server {
                 // -ai` asks before it decides what to attach.
                 "Tty": note.as_ref().is_some_and(|n| n["Tty"] == true),
                 "OpenStdin": note.as_ref().is_some_and(|n| n["OpenStdin"] == true),
+                "StopTimeout": note.as_ref().map_or(Value::Null, |n| n["StopTimeout"].clone()),
                 "StdinOnce": note.as_ref().is_some_and(|n| n["StdinOnce"] == true),
                 "Labels": labels_of(note.as_ref()),
             },
@@ -2826,6 +2826,18 @@ impl Server {
             out["Config"]["Healthcheck"] = h;
         }
         Some(out)
+    }
+
+    /// How long a stop waits before it kills. No time given means the
+    /// one the container was made with (Compose's `stop_grace_period`),
+    /// which is how long a database was promised to finish in.
+    fn stop_time(&self, req: &http::Request, id: &str) -> String {
+        req.param("t").filter(|t| !t.is_empty()).unwrap_or_else(|| {
+            self.read_note(id)
+                .and_then(|n| n["StopTimeout"].as_u64())
+                .unwrap_or(10)
+                .to_string()
+        })
     }
 
     /// What a container has written, and that with its image under it,
@@ -3020,13 +3032,13 @@ impl Server {
                         .filter_map(|(_, note)| note["Image"].as_str().map(str::to_owned))
                         .collect();
                     let listed = self.docker_images();
-                    for (key, _) in store.list().unwrap_or_default() {
+                    for (key, digest) in store.list().unwrap_or_default() {
                         let Some(name) = store.name_of(&key) else {
                             continue;
                         };
                         if !listed
                             .iter()
-                            .find(|i| i["RepoTags"][0] == name.as_str())
+                            .find(|i| i["Id"] == digest.trim())
                             .is_some_and(|i| asked(i, i["Created"].as_u64().unwrap_or(0)))
                         {
                             continue;
@@ -3793,10 +3805,22 @@ impl Server {
             .flatten()
             .map(|i| {
                 let name = i["name"].as_str().or(i["reference"].as_str()).unwrap_or("");
+                // Pulled by digest: listed by it, and by its tag only
+                // if one was given as well.
+                let (tags, digests) = match name.split_once('@') {
+                    Some((named, digest)) => (
+                        Some(named)
+                            .filter(|n| repository(n) != *n)
+                            .into_iter()
+                            .collect(),
+                        vec![format!("{}@{digest}", repository(named))],
+                    ),
+                    None => (vec![name], Vec::new()),
+                };
                 json!({
                     "Id": i["digest"],
-                    "RepoTags": [name],
-                    "RepoDigests": [],
+                    "RepoTags": tags,
+                    "RepoDigests": digests,
                     // No date of its own: when it was named here.
                     "Created": match unix_of(i["created"].as_str().unwrap_or("")) {
                         0 => i["reference"]
@@ -3818,13 +3842,26 @@ impl Server {
     fn docker_image_inspect(&self, name: &str) -> Option<Value> {
         let store = Store::new(Store::default_root());
         let image = store.local(name)?;
-        let created = store
+        let doc = store
             .config_json(name)
             .and_then(|c| serde_json::from_slice::<Value>(&c).ok())
-            .and_then(|c| c["created"].as_str().map(unix_of))
+            .unwrap_or(Value::Null);
+        let created = doc["created"]
+            .as_str()
+            .map(unix_of)
             .filter(|at| *at > 0)
             .or_else(|| store.tagged_at(name))
             .unwrap_or(0);
+        // The image's own record of how to run it is already in the
+        // shape a client asks for: labels, health check, ports, all of it.
+        let mut config = Some(doc["config"].clone())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
+        config["Env"] = json!(image.env);
+        config["Cmd"] = json!(image.cmd);
+        config["Entrypoint"] = json!(image.entrypoint);
+        config["WorkingDir"] = json!(image.working_dir.unwrap_or_default());
+        config["User"] = json!(image.user.unwrap_or_default());
         let size = self
             .docker_images()
             .iter()
@@ -3837,12 +3874,8 @@ impl Server {
             "Created": rfc3339(created),
             "Metadata": { "LastTagTime": rfc3339(created) },
             "Os": "linux",
-            "Architecture": arch(),
-            "Config": {
-                "Env": image.env, "Cmd": image.cmd, "Entrypoint": image.entrypoint,
-                "WorkingDir": image.working_dir.unwrap_or_default(),
-                "User": image.user.unwrap_or_default(),
-            },
+            "Architecture": doc["architecture"].as_str().unwrap_or(arch()),
+            "Config": config,
             "RootFS": { "Type": "layers", "Layers": image.diff_ids },
             "Size": size,
         }))

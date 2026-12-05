@@ -283,6 +283,7 @@ impl MountPlan {
         mut self,
         sysctls: &[(String, String)],
         rlimits: &[(u32, u64, u64)],
+        oom_score_adj: Option<i32>,
     ) -> Result<Self, PlanError> {
         let rootfs = PathBuf::from(std::ffi::OsStr::from_bytes(self.rootfs.as_bytes()));
         let mut at = self
@@ -308,6 +309,19 @@ impl MountPlan {
                     data: value.clone().into_bytes(),
                 },
                 "setting a sysctl",
+            );
+        }
+        // Written by the container's first process about itself, and
+        // inherited by everything it starts. Lowering it takes a
+        // privilege an unprivileged user's container has not got, and
+        // then the write is refused and says so.
+        if let Some(adj) = oom_score_adj {
+            add(
+                Op::WriteFile {
+                    target: cstr(&join(&rootfs, "proc/self/oom_score_adj"))?,
+                    data: adj.to_string().into_bytes(),
+                },
+                "setting the OOM score (--oom-score-adj)",
             );
         }
         for &(resource, soft, hard) in rlimits {

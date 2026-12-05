@@ -79,7 +79,7 @@ enum Command {
     /// Run a command inside a running container.
     Exec(ExecArgs),
     /// Build an image from a Dockerfile.
-    Build(BuildArgs),
+    Build(Box<BuildArgs>),
     /// Download an image and extract it into the local store.
     Pull(PullArgs),
     /// Upload a local image to a registry.
@@ -415,6 +415,11 @@ struct RunArgs {
     #[arg(long = "sysctl", value_name = "NAME=VALUE")]
     sysctls: Vec<String>,
 
+    /// How readily the kernel kills this container when memory runs
+    /// out: -1000 (never) to 1000 (first). Lowering it needs root.
+    #[arg(long, value_name = "N", allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-1000..=1000))]
+    oom_score_adj: Option<i32>,
+
     /// Hostname inside the container's UTS namespace.
     #[arg(long, default_value = "container")]
     hostname: String,
@@ -742,6 +747,7 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
                 RunArgs {
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
+                    oom_score_adj: None,
                     detach: true,
                     name: Some(id.clone()),
                     network: "bridge".into(),
@@ -821,6 +827,7 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
                 RunArgs {
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
+                    oom_score_adj: None,
                     detach: true,
                     privileged: true,
                     name: Some(KUBE.into()),
@@ -1216,6 +1223,11 @@ struct BuildArgs {
     #[arg(long = "build-arg")]
     build_args: Vec<String>,
 
+    /// A label for the image, `KEY=value`, over any the file gives the
+    /// same name. Repeatable.
+    #[arg(long = "label")]
+    labels: Vec<String>,
+
     /// The network a RUN step gets: `bridge`, `none`, `host`, or one
     /// you created. The same values `run --network` takes, because a
     /// step is an ordinary container.
@@ -1490,7 +1502,7 @@ fn real_main() -> Result<ExitCode> {
         Command::Rm(a) => cmd_rm(&paths, a),
         Command::Logs(a) => cmd_logs(&paths, a),
         Command::Exec(a) => cmd_exec(&paths, a),
-        Command::Build(a) => cmd_build(&paths, a),
+        Command::Build(a) => cmd_build(&paths, *a),
         Command::Pull(a) => cmd_pull(a),
         Command::Push(a) => cmd_push(&paths, a),
         Command::Images { platform } => cmd_images(platform.as_deref()),
@@ -2234,6 +2246,7 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             .or(image_stop_signal.as_ref())
             .map(|s| parse_signal(s))
             .transpose()?,
+        oom_score_adj: args.oom_score_adj,
         sysctls,
         rlimits,
         bridge,
@@ -4187,6 +4200,7 @@ fn stack_run(paths: &Paths, st: &stack::Stack, args: &StackRunArgs) -> Result<Ex
     let run = RunArgs {
         network_alias: Vec::new(),
         extra_network: Vec::new(),
+        oom_score_adj: None,
         name: Some(id.clone()),
         detach: false,
         network: shared_with(st, svc.network.as_ref()).unwrap_or_else(|| "bridge".into()),
@@ -4281,6 +4295,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
             paths,
             BuildArgs {
                 platform: None,
+                labels: Vec::new(),
                 build_contexts: Vec::new(),
                 tag: tag.clone(),
                 file: svc.dockerfile.as_ref().map(|d| context.join(d)),
@@ -4440,6 +4455,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
             let args = RunArgs {
                 network_alias: Vec::new(),
                 extra_network: Vec::new(),
+                oom_score_adj: None,
                 rootfs: None,
                 pull: false,
                 detach: true,
@@ -6192,6 +6208,13 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
             Instruction::Arg(k, default) => {
                 // A --build-arg wins over the file's default, which is the
                 // point of having a default.
+                // The platform names every build knows, for a file
+                // that declares them: what is built for, and on what.
+                if !arg_vars.contains_key(k)
+                    && let Some(v) = build::platform_arg(k, args.platform.as_deref())
+                {
+                    arg_vars.insert(k.clone(), v);
+                }
                 if !arg_vars.contains_key(k)
                     && let Some(d) = default
                 {
@@ -6400,6 +6423,28 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                     .volumes
                     .extend(v.iter().map(|x| build::expand(x, &vars)));
             }
+            Instruction::Platform(p) => {
+                // Known to a FROM whether or not an ARG declared them.
+                let mut known = vars.clone();
+                for name in ["BUILDPLATFORM", "TARGETPLATFORM"] {
+                    if let Some(v) = build::platform_arg(name, args.platform.as_deref()) {
+                        known.entry(name.to_owned()).or_insert(v);
+                    }
+                }
+                let asked = build::expand(p, &known);
+                let target = known["TARGETPLATFORM"].clone();
+                // ponytail: a stage is built for what the build is for.
+                // One for another machine - a compiler stage on the
+                // builder's own, under a cross build - needs a second
+                // store view per stage; say so until someone needs it.
+                if !asked.is_empty() && asked != target {
+                    cleanup_staging();
+                    bail!(
+                        "FROM --platform={asked}: a stage for a platform other than the \
+                         build's ({target}) is not implemented"
+                    );
+                }
+            }
             Instruction::Copy {
                 sources,
                 dest,
@@ -6407,7 +6452,24 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 chown,
                 chmod,
                 unpack,
+                inline,
             } => {
+                // Here-documents: written out, and copied from there
+                // as from a directory given by name.
+                let from = &match inline.is_empty() {
+                    true => from.clone(),
+                    false => {
+                        let key = format!("here-document-{n}");
+                        let dir = staging.join(&key);
+                        std::fs::create_dir_all(&dir)?;
+                        for (name, text) in inline {
+                            std::fs::write(dir.join(name), text)
+                                .with_context(|| format!("writing the here-document {name}"))?;
+                        }
+                        named_dirs.insert(key.clone(), dir);
+                        Some(key)
+                    }
+                };
                 if args.warm.is_some() && from.is_some() {
                     // As far as a warming build goes: the rest needs a
                     // stage only the real build has.
@@ -6714,6 +6776,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 let run = RunArgs {
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
+                    oom_score_adj: None,
                     name: Some(step_id.clone()),
                     layer: built.layers.clone(),
                     network: network.clone(),
@@ -6866,6 +6929,10 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
     let mut diff_ids: Vec<String> = base_diff_ids.clone();
     diff_ids.extend(built.diff_ids.iter().cloned());
 
+    for l in &args.labels {
+        let (k, v) = l.split_once('=').unwrap_or((l, ""));
+        built.labels.insert(k.to_owned(), v.to_owned());
+    }
     let config = serde_json::json!({
         // What it was built for: the platform asked for, or this one.
         "architecture": rustainer_image::registry::normalise_arch(

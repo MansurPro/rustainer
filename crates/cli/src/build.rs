@@ -693,6 +693,26 @@ pub fn settle_directory_times(dir: &Path) {
     }
 }
 
+/// The platform names a Dockerfile may declare with `ARG` and be given
+/// without anyone passing them: what the build is for (`platform`, or
+/// this machine) and what it runs on.
+pub fn platform_arg(name: &str, platform: Option<&str>) -> Option<String> {
+    let host = rustainer_image::registry::normalise_arch(std::env::consts::ARCH);
+    let target = match platform {
+        Some(p) => rustainer_image::registry::normalise_arch(p.split('/').nth(1).unwrap_or(p)),
+        None => host.clone(),
+    };
+    Some(match name {
+        "TARGETPLATFORM" => format!("linux/{target}"),
+        "TARGETARCH" => target,
+        "BUILDPLATFORM" => format!("linux/{host}"),
+        "BUILDARCH" => host,
+        "TARGETOS" | "BUILDOS" => "linux".to_owned(),
+        "TARGETVARIANT" | "BUILDVARIANT" => String::new(),
+        _ => return None,
+    })
+}
+
 /// The instructions that produce a layer, in order, for reporting.
 pub fn describe(i: &Instruction) -> String {
     match i {
@@ -718,6 +738,7 @@ pub fn describe(i: &Instruction) -> String {
         Instruction::Expose(p) => format!("EXPOSE {p}"),
         Instruction::Label(k, v) => format!("LABEL {k}={v}"),
         Instruction::Arg(k, _) => format!("ARG {k}"),
+        Instruction::Platform(p) => format!("FROM --platform={p}"),
         Instruction::Healthcheck { test, .. } if test.is_empty() => "HEALTHCHECK NONE".into(),
         Instruction::Healthcheck { test, .. } => format!("HEALTHCHECK CMD {}", test.join(" ")),
         Instruction::StopSignal(s) => format!("STOPSIGNAL {s}"),
