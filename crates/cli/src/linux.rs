@@ -155,6 +155,14 @@ enum Command {
     },
     /// Remove an image from the local store.
     Rmi(RmiArgs),
+    /// Give an image another name: `tag app:1 registry.example/app:1`.
+    Tag {
+        source: String,
+        target: String,
+        /// Name another platform's build of it, e.g. `linux/amd64`.
+        #[arg(long)]
+        platform: Option<String>,
+    },
     /// Run a command as this user appears inside their containers: as
     /// root over their own id and their sub-id range. What an
     /// unprivileged user needs in order to look at, or delete, files a
@@ -1443,6 +1451,18 @@ fn real_main() -> Result<ExitCode> {
         Command::Push(a) => cmd_push(&paths, a),
         Command::Images { platform } => cmd_images(platform.as_deref()),
         Command::Rmi(a) => cmd_rmi(a),
+        Command::Tag {
+            source,
+            target,
+            platform,
+        } => {
+            let digest = Store::new(Store::default_root())
+                .platform(platform.as_deref())
+                .tag(&source, &target)
+                .with_context(|| format!("tagging {source} as {target}"))?;
+            println!("{digest}");
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Scan { image, json } => cmd_scan(&image, json),
         Command::Kube(c) => cmd_kube(&paths, c),
         Command::Model(c) => cmd_model(&paths, c),
