@@ -268,6 +268,15 @@ impl State {
         }
     }
 
+    /// Exited, with its supervisor still there: between two runs under
+    /// a restart policy, or in the moment before the supervisor leaves.
+    pub fn restarting(&self) -> bool {
+        self.status == Status::Exited
+            && self
+                .supervisor_pid
+                .is_some_and(|p| alive(p, self.supervisor_start_time))
+    }
+
     pub fn load(paths: &Paths, id: &str) -> std::io::Result<Self> {
         let bytes = std::fs::read(paths.state_file(id))?;
         serde_json::from_slice(&bytes).map_err(std::io::Error::other)

@@ -657,6 +657,15 @@ D run -d --name again --network none --restart on-failure:2 "$IMG" sh -c 'exit 1
 for _ in $(seq 20); do [ "$(D inspect -f '{{.State.Status}} {{.RestartCount}}' again 2>&1)" = "exited 2" ] && break; sleep 0.5; done
 check "docker inspect counts the restarts a policy made" "$(D inspect -f '{{.State.Status}} {{.RestartCount}}' again 2>&1)" "exited 2"
 D rm -f again >/dev/null 2>&1
+D run -d --name looping --network none --restart always "$IMG" sh -c 'sleep 0.2; exit 3' >/dev/null 2>&1
+sleep 5
+# By now its backoff is seconds long, so this is almost surely in one.
+contains "a container between restarts is listed as restarting" \
+    "$(for _ in $(seq 20); do S=$(D ps -a --filter name=looping --format '{{.State}}' 2>&1); [ "$S" = restarting ] && break; sleep 0.1; done; echo "$S")" "restarting"
+D start looping >/dev/null 2>&1
+check "starting it then is not an error, and not a second copy" \
+    "$? $(ps -eo args 2>/dev/null | grep -c '[s]upervise looping$')" "0 1"
+D rm -f looping >/dev/null 2>&1
 D system prune -f >/dev/null 2>&1
 check "docker system prune finishes: there is no build cache apart from the images" "$?" "0"
 D volume create kept >/dev/null 2>&1
@@ -691,7 +700,7 @@ if "$B" run --rm "$IMG" true >/dev/null 2>&1; then
             check "a container on an internal network reaches nothing outside it" "$(REACH closednet)" "closed"
             D run -d --name inside1 --network closednet "$IMG" sleep 300 >/dev/null 2>&1
             check "docker network inspect lists who is on a network" \
-                "$(D network inspect -f '{{range .Containers}}{{.Name}} {{end}}' closednet 2>&1)" "inside1 "
+                "$(D network inspect -f '{{range .Containers}}{{.Name}} {{.IPv4Address}} {{end}}' closednet 2>&1 | sed 's/ 10[0-9.]*\/24 / with-prefix/')" "inside1 with-prefix"
             check "but still reaches the others on it" \
                 "$(D run --rm --network closednet "$IMG" sh -c 'ping -c 1 -W 2 inside1 >/dev/null 2>&1 && echo reached' 2>&1 | tail -1)" "reached"
             check "and an ordinary network still reaches out afterwards" "$(REACH plainnet)" "out"

@@ -2936,6 +2936,28 @@ fn cmd_start(paths: &Paths, id: &str) -> Result<ExitCode> {
     if matches!(st.observed_status(), Status::Running | Status::Created) {
         bail!("{id} is already running");
     }
+    // Exited, and its supervisor still there. Either it is on its way
+    // out, which takes a moment - or it is waiting to start the
+    // container again under a restart policy, and a second supervisor
+    // beside it would be two of everything. Then the start that was
+    // asked for is already going to happen.
+    //
+    // One that has been told to stop is leaving, however long its
+    // backoff has left to run - ten seconds at most - and is waited for:
+    // `restart` is a stop and then this.
+    let began = std::time::Instant::now();
+    while st.restarting() {
+        let leaving = supervise::stop_was_requested(paths, id);
+        let patience = Duration::from_secs(if leaving { 12 } else { 1 });
+        if began.elapsed() > patience {
+            if leaving {
+                bail!("{id} was stopped and its supervisor has not left; try again");
+            }
+            println!("{id}");
+            return Ok(ExitCode::SUCCESS);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     // Everything a start needs is in the stored config, and the
     // supervisor already knows how to bring a container up from it more
     // than once - that is what a restart policy is. So this is `run`

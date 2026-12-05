@@ -1793,7 +1793,7 @@ fn stop_sentinel(paths: &Paths, id: &str) -> std::path::PathBuf {
     paths.dir(id).join("stop-requested")
 }
 
-fn stop_was_requested(paths: &Paths, id: &str) -> bool {
+pub fn stop_was_requested(paths: &Paths, id: &str) -> bool {
     stop_sentinel(paths, id).exists()
 }
 

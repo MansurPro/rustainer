@@ -1280,16 +1280,26 @@ impl Server {
                     Some(mut n) => {
                         // Who is on it, which only an inspect is asked.
                         let mut on = serde_json::Map::new();
+                        // An address with its prefix, which is how a
+                        // client parses it.
+                        let prefix = n["IPAM"]["Config"][0]["Subnet"]
+                            .as_str()
+                            .and_then(|s| s.split('/').nth(1))
+                            .map_or_else(
+                                || rustainer_core::net::SUBNET_PREFIX.to_string(),
+                                str::to_owned,
+                            );
                         for c in self.docker_ps(false) {
                             let at = &c["NetworkSettings"]["Networks"][*name];
-                            if let (Some(id), Some(ip)) =
-                                (c["Id"].as_str(), at["IPAddress"].as_str())
-                            {
+                            if let (Some(id), Some(ip)) = (
+                                c["Id"].as_str(),
+                                at["IPAddress"].as_str().filter(|ip| !ip.is_empty()),
+                            ) {
                                 on.insert(
                                     id.to_owned(),
                                     json!({
                                         "Name": c["Names"][0].as_str().unwrap_or("").trim_start_matches('/'),
-                                        "IPv4Address": ip,
+                                        "IPv4Address": format!("{ip}/{prefix}"),
                                     }),
                                 );
                             }
@@ -1646,7 +1656,8 @@ impl Server {
             };
             let observed = st.observed_status();
             let running = matches!(observed, Status::Running | Status::Created);
-            if !all && !running {
+            let restarting = st.restarting();
+            if !all && !running && !restarting {
                 continue;
             }
             let cfg = Config::load(&self.paths, id).ok();
@@ -1665,6 +1676,9 @@ impl Server {
                 }
             } else if running {
                 "Up".to_owned()
+            } else if restarting {
+                let code = st.exit_code.or(st.signal.map(|s| 128 + s)).unwrap_or(-1);
+                format!("Restarting ({code})")
             } else {
                 // Killed by a signal is 128 plus the signal, as a shell
                 // and Docker both report it.
@@ -1681,6 +1695,7 @@ impl Server {
                 "State": match (paused, running) {
                     (true, _) => "paused",
                     (_, true) => "running",
+                    _ if restarting => "restarting",
                     _ => "exited",
                 },
                 "Status": status,
@@ -1770,6 +1785,21 @@ impl Server {
                 &format!("Conflict. The container name \"/{id}\" is already in use"),
             );
         }
+        // `container:` followed by an id, as Compose writes
+        // `network_mode: service:web`: the engine knows names.
+        for key in ["NetworkMode", "IpcMode"] {
+            let Some(other) = spec["HostConfig"][key]
+                .as_str()
+                .and_then(|m| m.strip_prefix("container:"))
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            match self.resolve(&other) {
+                Some(name) => spec["HostConfig"][key] = json!(format!("container:{name}")),
+                None => return fail(stream, 404, &format!("No such container: {other}")),
+            }
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -1800,10 +1830,26 @@ impl Server {
             .filter(|p| p.starts_with('/') && !p.contains(':') && !taken.contains(p))
             .collect();
         let mut anonymous = Vec::new();
-        for path in wanted {
+        let unnamed = || -> std::io::Result<String> {
             let mut b = [0u8; 32];
             std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
-            let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
+            Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+        };
+        // The same thing as Compose writes it: a volume mount that
+        // names no volume.
+        for m in spec["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .into_iter()
+            .flatten()
+        {
+            if m["Type"] == "volume" && m["Source"].as_str().is_none_or(str::is_empty) {
+                let name = unnamed()?;
+                m["Source"] = json!(name);
+                anonymous.push(name);
+            }
+        }
+        for path in wanted {
+            let name = unnamed()?;
             let bind = json!(format!("{name}:{path}"));
             match spec["HostConfig"]["Binds"].as_array_mut() {
                 Some(binds) => binds.push(bind),
@@ -2530,10 +2576,14 @@ impl Server {
                 .as_ref()
                 .and_then(|s| s.init_pid)
                 .is_some_and(|p| rustainer_core::cgroup::frozen(p, id));
+        // Between two runs under a restart policy: its supervisor is
+        // waiting to start it again.
+        let restarting = st.as_ref().is_some_and(State::restarting);
         let status = match observed {
             None => "created",
             Some(_) if paused => "paused",
             Some(_) if running => "running",
+            Some(_) if restarting => "restarting",
             Some(_) => "exited",
         };
         // Published ports, as `docker port` reads them.
@@ -2583,7 +2633,7 @@ impl Server {
                 "Status": status,
                 "Running": running,
                 "Paused": paused,
-                "Restarting": false,
+                "Restarting": restarting,
                 "OOMKilled": st.as_ref().is_some_and(|s| s.oom_killed),
                 "Dead": false,
                 "Pid": st.as_ref().and_then(|s| s.init_pid).filter(|_| running).unwrap_or(0),
@@ -3571,6 +3621,7 @@ impl Server {
             "RepoTags": [name],
             "RepoDigests": [],
             "Created": rfc3339(created),
+            "Metadata": { "LastTagTime": rfc3339(created) },
             "Os": "linux",
             "Architecture": arch(),
             "Config": {
