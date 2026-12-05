@@ -847,6 +847,103 @@ impl Server {
             }
             ("GET", ["images", "json"]) => ok(stream, 200, &Value::Array(self.docker_images())),
             ("POST", ["images", "create"]) => self.docker_pull(stream, req),
+            ("POST", ["images", "prune"]) => self.docker_prune(stream, req, "images"),
+            ("POST", ["containers", "prune"]) => self.docker_prune(stream, req, "containers"),
+            ("POST", ["volumes", "prune"]) => self.docker_prune(stream, req, "volumes"),
+            ("POST", ["networks", "prune"]) => self.docker_prune(stream, req, "networks"),
+            ("GET", ["system", "df"]) => {
+                let images = self.docker_images();
+                let size: u64 = images.iter().filter_map(|i| i["Size"].as_u64()).sum();
+                let volumes: Vec<Value> = self
+                    .docker_volumes()
+                    .into_iter()
+                    .map(|mut v| {
+                        // Not measured: walking every volume to answer
+                        // a question about disk is its own disk load.
+                        v["UsageData"] = json!({ "Size": -1, "RefCount": -1 });
+                        v
+                    })
+                    .collect();
+                ok(
+                    stream,
+                    200,
+                    &json!({
+                        "LayersSize": size, "Images": images,
+                        "Containers": self.docker_ps(true), "Volumes": volumes,
+                        "BuildCache": [],
+                    }),
+                )
+            }
+            ("POST", ["images", rest @ .., "tag"]) if !rest.is_empty() => {
+                let source = rest.join("/");
+                let target = match (req.param("repo"), req.param("tag")) {
+                    (Some(r), Some(t)) if !t.is_empty() => format!("{r}:{t}"),
+                    (Some(r), _) => r,
+                    _ => String::new(),
+                };
+                if !is_name(&target) {
+                    return Some(fail(
+                        stream,
+                        400,
+                        "a name to tag the image with is required",
+                    ));
+                }
+                let (code, _, err) = self.capture(&["tag", &source, &target]);
+                let err = String::from_utf8_lossy(&err);
+                match code {
+                    0 => empty(stream, 201),
+                    _ if err.contains("no image") => {
+                        fail(stream, 404, &format!("No such image: {source}"))
+                    }
+                    _ => fail(stream, 400, &err),
+                }
+            }
+            ("POST", ["images", rest @ .., "push"]) if !rest.is_empty() => {
+                self.docker_push(stream, req, &rest.join("/"))
+            }
+            ("GET", ["images", rest @ .., "history"]) if !rest.is_empty() => {
+                let name = rest.join("/");
+                let store = Store::new(Store::default_root());
+                let Some(config) = store
+                    .config_json(&name)
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                else {
+                    return Some(fail(stream, 404, &format!("No such image: {name}")));
+                };
+                let id = store.local(&name).map(|i| i.digest).unwrap_or_default();
+                // Newest first, as Docker lists it; only the newest is
+                // an image anyone can name.
+                let mut steps: Vec<Value> = config["history"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|h| {
+                        json!({
+                            "Id": "<missing>", "Created": 0,
+                            "CreatedBy": h["created_by"].as_str().unwrap_or(""),
+                            "Tags": null, "Size": 0,
+                            "Comment": h["comment"].as_str().unwrap_or(""),
+                        })
+                    })
+                    .collect();
+                // An image whose config tells no history still has layers.
+                if steps.is_empty() {
+                    for _ in config["rootfs"]["diff_ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                    {
+                        steps.push(json!({ "Id": "<missing>", "Created": 0, "CreatedBy": "",
+                                           "Tags": null, "Size": 0, "Comment": "" }));
+                    }
+                }
+                steps.reverse();
+                if let Some(top) = steps.first_mut() {
+                    top["Id"] = json!(id);
+                    top["Tags"] = json!([name]);
+                }
+                ok(stream, 200, &Value::Array(steps))
+            }
             ("GET", ["images", rest @ .., "json"]) if !rest.is_empty() => {
                 let name = rest.join("/");
                 match self.docker_image_inspect(&name) {
@@ -1732,6 +1829,220 @@ impl Server {
             },
             "Mounts": mounts_of(note.as_ref()),
         }))
+    }
+
+    /// `docker push`: this engine's `push`, its progress sent a line at
+    /// a time. The credentials the client sends go to it in its
+    /// environment, never on its command line.
+    fn docker_push(
+        &self,
+        stream: &mut TcpStream,
+        req: &http::Request,
+        name: &str,
+    ) -> std::io::Result<()> {
+        use std::process::{Command, Stdio};
+        let reference = match req.param("tag").filter(|t| !t.is_empty()) {
+            Some(t) if !name.rsplit('/').next().is_some_and(|n| n.contains(':')) => {
+                format!("{name}:{t}")
+            }
+            _ => name.to_owned(),
+        };
+        if !is_name(&reference) {
+            return fail(stream, 400, &format!("not a valid reference: {reference}"));
+        }
+        if Store::new(Store::default_root())
+            .platforms_of(&reference)
+            .is_empty()
+        {
+            return fail(
+                stream,
+                404,
+                &format!("An image does not exist locally with the tag: {reference}"),
+            );
+        }
+        // `X-Registry-Auth`: base64 of a JSON document with a username
+        // and a password, or an identity token this does not speak.
+        let auth = req
+            .header("x-registry-auth")
+            .and_then(|h| unbase64(&h.replace('-', "+").replace('_', "/")))
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|a| {
+                let user = a["username"].as_str().filter(|u| !u.is_empty())?;
+                Some(format!("{user}:{}", a["password"].as_str().unwrap_or("")))
+            });
+        let mut cmd = Command::new(&self.exe);
+        if let Some(root) = &self.root_arg {
+            cmd.arg("--root").arg(root);
+        }
+        if let Some(auth) = auth {
+            cmd.env("RUSTAINER_REGISTRY_AUTH", auth);
+        }
+        let mut child = cmd
+            .args(["push", &reference])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        stream.write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nApi-Version: {API_VERSION}\r\n\
+                 Content-Type: application/json\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )?;
+        let mut say = |v: Value| -> std::io::Result<()> {
+            stream.write_all(format!("{v}\n").as_bytes())?;
+            stream.flush()
+        };
+        say(json!({ "status": format!("The push refers to repository [{reference}]") }))?;
+        if let Some(out) = child.stdout.take() {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                say(json!({ "status": line }))?;
+            }
+        }
+        let done = child.wait_with_output()?;
+        match done.status.success() {
+            true => Ok(()),
+            false => {
+                let why = String::from_utf8_lossy(&done.stderr).trim().to_owned();
+                say(json!({ "errorDetail": { "message": why }, "error": why }))
+            }
+        }
+    }
+
+    /// The `prune` of containers, images, volumes or networks: remove
+    /// what nothing is using, and say what went.
+    fn docker_prune(
+        &self,
+        stream: &mut TcpStream,
+        req: &http::Request,
+        what: &str,
+    ) -> std::io::Result<()> {
+        let wanted = filters(req);
+        // Filters this does not apply are refused: a prune that ignored
+        // one would remove more than was asked for.
+        let known: &[&str] = match what {
+            "images" => &["dangling"],
+            "volumes" => &["all"],
+            _ => &[],
+        };
+        if let Some(bad) = wanted.keys().find(|k| !known.contains(&k.as_str())) {
+            return fail(stream, 400, &format!("invalid filter '{bad}'"));
+        }
+        let yes = |key: &str| {
+            wanted
+                .get(key)
+                .is_some_and(|v| v.iter().any(|x| x == "true" || x == "1"))
+        };
+        let no = |key: &str| {
+            wanted
+                .get(key)
+                .is_some_and(|v| v.iter().any(|x| x == "false" || x == "0"))
+        };
+        let mut gone: Vec<String> = Vec::new();
+        match what {
+            "containers" => {
+                for c in self.docker_ps(true) {
+                    if c["State"] == "running" || c["State"] == "paused" {
+                        continue;
+                    }
+                    let name = c["Names"][0]
+                        .as_str()
+                        .unwrap_or("")
+                        .trim_start_matches('/')
+                        .to_owned();
+                    let removed =
+                        !self.paths.dir(&name).exists() || self.capture(&["rm", &name]).0 == 0;
+                    if removed {
+                        let _ = std::fs::remove_file(self.note_path(&name));
+                        gone.push(c["Id"].as_str().unwrap_or(&name).to_owned());
+                    }
+                }
+                ok(
+                    stream,
+                    200,
+                    &json!({ "ContainersDeleted": gone, "SpaceReclaimed": 0 }),
+                )
+            }
+            "images" => {
+                // An image with no name is one nothing here keeps, so
+                // "dangling" finds none. With `-a` it is every image no
+                // container was made from.
+                if no("dangling") {
+                    let store = Store::new(Store::default_root());
+                    let used: Vec<Vec<String>> = self
+                        .paths
+                        .list()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter_map(|id| Config::load(&self.paths, id).ok().map(|c| c.layers))
+                        .collect();
+                    let waiting: Vec<String> = self
+                        .created_only(&self.paths.list().unwrap_or_default())
+                        .iter()
+                        .filter_map(|(_, note)| note["Image"].as_str().map(str::to_owned))
+                        .collect();
+                    for (key, _) in store.list().unwrap_or_default() {
+                        let Some(name) = store.name_of(&key) else {
+                            continue;
+                        };
+                        let Some(image) = store.local(&name) else {
+                            continue;
+                        };
+                        let layers: Vec<String> = image
+                            .layers
+                            .iter()
+                            .map(|l| l.to_string_lossy().into_owned())
+                            .collect();
+                        let in_use = used.iter().any(|u| u.starts_with(&layers))
+                            || waiting
+                                .iter()
+                                .any(|w| store.local(w).is_some_and(|i| i.digest == image.digest));
+                        if !in_use && self.capture(&["rmi", &name]).0 == 0 {
+                            gone.push(name);
+                        }
+                    }
+                }
+                let deleted: Vec<Value> = gone.iter().map(|n| json!({ "Untagged": n })).collect();
+                ok(
+                    stream,
+                    200,
+                    &json!({ "ImagesDeleted": deleted, "SpaceReclaimed": 0 }),
+                )
+            }
+            "volumes" => {
+                // Without `--all`, only volumes nobody named - and those
+                // live and die with their container here.
+                if yes("all") {
+                    for v in self.docker_volumes() {
+                        let name = v["Name"].as_str().unwrap_or("").to_owned();
+                        if self.capture(&["volume", "rm", &name]).0 == 0 {
+                            self.set_labels("volume", &name, &Value::Null);
+                            gone.push(name);
+                        }
+                    }
+                }
+                ok(
+                    stream,
+                    200,
+                    &json!({ "VolumesDeleted": gone, "SpaceReclaimed": 0 }),
+                )
+            }
+            _ => {
+                for n in self.docker_networks() {
+                    let name = n["Name"].as_str().unwrap_or("").to_owned();
+                    // The engine refuses one a container is still on.
+                    if !matches!(name.as_str(), "bridge" | "host" | "none")
+                        && self.capture(&["network", "rm", &name]).0 == 0
+                    {
+                        self.set_labels("network", &name, &Value::Null);
+                        gone.push(name);
+                    }
+                }
+                ok(stream, 200, &json!({ "NetworksDeleted": gone }))
+            }
+        }
     }
 
     /// `docker save`: this engine's `save`, sent as it is written.

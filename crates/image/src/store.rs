@@ -693,6 +693,31 @@ impl Store {
             .0)
     }
 
+    /// Give an image a second name. The image is not copied: a name is
+    /// a pointer, and now there are two.
+    pub fn tag(&self, source: &str, target: &str) -> Result<String, Error> {
+        let from = Reference::parse(source).map_err(Error::Reference)?;
+        let to = Reference::parse(target).map_err(Error::Reference)?;
+        let none = || Error::NoSuchImage {
+            reference: source.to_owned(),
+        };
+        let digest =
+            std::fs::read_to_string(self.tag_path(&from.store_key())).map_err(|_| none())?;
+        let digest = digest.trim().to_owned();
+        let config =
+            std::fs::read(self.image_dir(&digest).join("config.json")).map_err(|_| none())?;
+        self.record_tag(&to, &digest, &self.arch_of(&config))?;
+        Ok(digest)
+    }
+
+    /// An image's config, as it was stored: the document its history,
+    /// labels and everything else are read from.
+    pub fn config_json(&self, reference: &str) -> Option<Vec<u8>> {
+        let r = Reference::parse(reference).ok()?;
+        let digest = std::fs::read_to_string(self.tag_path(&r.store_key())).ok()?;
+        std::fs::read(self.image_dir(digest.trim()).join("config.json")).ok()
+    }
+
     /// The architectures a name has an image for in this store.
     pub fn platforms_of(&self, reference: &str) -> Vec<String> {
         let Ok(r) = Reference::parse(reference) else {

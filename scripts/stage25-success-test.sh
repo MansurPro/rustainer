@@ -451,7 +451,55 @@ check "docker import makes an image of a filesystem, and it runs" \
     "$(D run --rm --network none apiimported:1 sh -c 'echo imported' 2>&1)" "imported"
 
 echo
-echo "12. What is not there says so"
+echo "12. tag, push, history, and tidying up"
+D tag "$IMG" tagged:1 >/dev/null 2>&1
+check "docker tag gives an image a second name, which runs" "$(D run --rm --network none tagged:1 echo tagged 2>&1)" "tagged"
+check "docker history lists how the image was made, newest first and by its id" \
+    "$(D history -q tagged:1 2>&1 | head -1 | grep -c missing)" "0"
+contains "docker system df answers" "$(D system df --format '{{.Type}}' 2>&1 | tr '\n' ' ')" "Images"
+if command -v python3 >/dev/null 2>&1; then
+    RPORT=$((33000 + ($$ % 9000)))
+    python3 scripts/fake-registry.py "$SCRATCH/reg" "$RPORT" > "$SCRATCH/reg.out" 2>&1 &
+    REG_PID=$!
+    for _ in $(seq 60); do grep -q '^ready ' "$SCRATCH/reg.out" 2>/dev/null && break; sleep 0.2; done
+    D tag "$IMG" "127.0.0.1:$RPORT/pushed:1" >/dev/null 2>&1
+    PUSH=$(timeout -s KILL 120 "$DOCKER" push "127.0.0.1:$RPORT/pushed:1" 2>&1); RC=$?
+    check "docker push succeeds" "$RC" "0"
+    check "and the registry has the image" \
+        "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$RPORT/v2/pushed/manifests/1")" "200"
+    contains "pushing what is not here is Docker's own error" \
+        "$(timeout -s KILL 60 "$DOCKER" push "127.0.0.1:$RPORT/nosuch:1" 2>&1)" "does not exist"
+    kill "$REG_PID" 2>/dev/null
+    D rmi "127.0.0.1:$RPORT/pushed:1" >/dev/null 2>&1
+else
+    skip "docker push: no python3 to run a registry with"
+fi
+D run --name finished --network none "$IMG" true >/dev/null 2>&1
+D run -d --name staying --network none "$IMG" sleep 300 >/dev/null 2>&1
+D container prune -f >/dev/null 2>&1
+check "docker container prune removes what has stopped and nothing else" \
+    "$(D ps -a --format '{{.Names}}' 2>&1 | sort | tr '\n' ' ')" "staying "
+D commit staying unused:1 >/dev/null 2>&1
+D image prune -f >/dev/null 2>&1
+contains "docker image prune alone leaves named images" "$(D images --format '{{.Repository}}' 2>&1)" "unused"
+D image prune -a -f >/dev/null 2>&1
+check "with -a it removes the ones no container was made from" "$(D images --format '{{.Repository}}' 2>&1 | grep -c '^unused$')" "0"
+check "and keeps the one a container is running on" \
+    "$(D exec staying echo still-here 2>&1) $(D run --rm --network none "$IMG" echo and-runnable 2>&1)" "still-here and-runnable"
+D volume create prunevol >/dev/null 2>&1
+D volume prune -f >/dev/null 2>&1
+contains "docker volume prune leaves a named volume" "$(D volume ls --format '{{.Name}}' 2>&1)" "prunevol"
+D volume prune -a -f >/dev/null 2>&1
+check "and with -a removes it" "$(D volume ls --format '{{.Name}}' 2>&1 | grep -c prunevol)" "0"
+D network create prunenet >/dev/null 2>&1
+D network prune -f >/dev/null 2>&1
+check "docker network prune removes a network nothing is on" "$(D network ls --format '{{.Name}}' 2>&1 | grep -c prunenet)" "0"
+contains "a prune with a filter this engine does not apply is refused" \
+    "$(D container prune -f --filter until=1h 2>&1)" "invalid filter"
+D rm -f staying >/dev/null 2>&1
+
+echo
+echo "13. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D plugin ls 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \
