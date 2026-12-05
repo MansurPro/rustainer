@@ -725,6 +725,22 @@ if [ "$(id -u)" = 0 ] && [ -w /proc/self/oom_score_adj ] && (echo -17 > /proc/se
 else
     skip "--oom-score-adj: lowering a score is not this user's to do"
 fi
+# A limit on what is kept of a container's output, as a Compose file
+# asks with `logging: options: max-size`. 300 lines of 40 bytes is
+# 12000; at 4k a file and two files, at most the last 8k is kept.
+D run --name talker --network none --log-opt max-size=4k --log-opt max-file=2 "$IMG" \
+    sh -c 'i=1; while [ $i -le 300 ]; do printf "line %04d %s\n" $i xxxxxxxxxxxxxxxxxxxxxxxxxxxxx; i=$((i+1)); sleep 0.002; done' >/dev/null 2>&1
+TALKED=$(D logs talker 2>/dev/null)
+contains "with --log-opt max-size the newest output is kept" "$TALKED" "line 0300"
+check "and the oldest is let go" "$(echo "$TALKED" | grep -c 'line 0001')" "0"
+KEPT=$(echo "$TALKED" | wc -c | tr -d ' ')
+check "what is kept is no more than the files allowed hold" \
+    "$([ "$KEPT" -gt 2000 ] && [ "$KEPT" -le 9000 ] && echo bounded || echo "$KEPT bytes")" "bounded"
+check "the lines kept are in order, across the file put aside and the one being written" \
+    "$(echo "$TALKED" | sort -c 2>&1 | wc -l | tr -d ' ')" "0"
+contains "a log option this engine has not got is said so" \
+    "$(D run --rm --network none --log-opt compress=true "$IMG" true 2>&1)" "does not implement --log-opt compress"
+D rm -f talker >/dev/null 2>&1
 D create -i --name fedlater --network none "$IMG" cat >/dev/null 2>&1
 check "docker start -ai gives a created container its input" \
     "$(echo typed-in | timeout -s KILL 30 "$DOCKER" start -ai fedlater 2>/dev/null)" "typed-in"
