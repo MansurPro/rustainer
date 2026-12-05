@@ -174,6 +174,11 @@ check "the volume survives rm" "$(R -v keeper:/v /bin/cat /v/a)" "persisted"
 echo
 echo "7. volume ls and volume rm"
 "$B" volume ls | grep -q keeper && ok "volume ls lists it" || bad "volume ls did not list it"
+# Containers from the sections above still name it, stopped or not, and
+# one of them started again would expect its data.
+HELD=$("$B" volume rm keeper 2>&1)
+case "$HELD" in *"in use by container"*) ok "volume rm refuses while a container still has it" ;; *) bad "volume rm did not refuse a volume in use (got '$HELD')" ;; esac
+for c in $(echo "$HELD" | sed -n 's/.*container(s): \(.*\)\. Remove.*/\1/p' | tr -d ','); do "$B" rm -f "$c" >/dev/null 2>&1; done
 "$B" volume rm keeper >/dev/null 2>&1 && ok "volume rm removes it" || bad "volume rm failed"
 "$B" volume ls | grep -q keeper && bad "it is still listed after rm" || ok "it is gone after rm"
 refuses "volume rm refuses a path, not just a name" "not a volume name" \

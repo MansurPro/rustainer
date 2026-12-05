@@ -1473,7 +1473,7 @@ fn plumb_network(pid: i32, n: &net::Network) -> Result<(), Error> {
 /// Read rather than remembered: the supervisor is started once per
 /// container and a network may have been created since, so a cached list
 /// would isolate against yesterday's set.
-fn known_bridges() -> Vec<String> {
+fn known_networks() -> Vec<net::Network> {
     let dir = crate::state::Paths::data_root().join("networks");
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir) {
@@ -1484,7 +1484,7 @@ fn known_bridges() -> Vec<String> {
             if let Ok(t) = std::fs::read_to_string(e.path())
                 && let Ok(n) = serde_json::from_str::<net::Network>(&t)
             {
-                out.push(n.bridge);
+                out.push(n);
             }
         }
     }
@@ -1596,14 +1596,35 @@ fn plumb_as(pid: i32, n: &net::Network, host_if: &str, peer: &str) -> Result<(),
     // rather than only for the network this container happens to be on.
     // Rebuilt from empty each time, which is what makes a removed
     // network stop being isolated against.
+    let known = known_networks();
     let mut bridges: Vec<String> = vec![net::BRIDGE.to_owned()];
-    bridges.extend(known_bridges());
+    bridges.extend(known.iter().map(|k| k.bridge.clone()));
     bridges.sort();
     bridges.dedup();
+    let internal: Vec<String> = known
+        .into_iter()
+        .filter(|k| k.internal)
+        .map(|k| k.bridge)
+        .collect();
     if bridges.len() > 1 {
-        fw.ensure_isolation(&bridges)?;
+        fw.ensure_isolation(&bridges, &internal)?;
     }
     Ok(())
+}
+
+/// Send a running container's first process one signal, and nothing
+/// else: no grace period, no record that it was asked to stop.
+pub fn signal(paths: &Paths, id: &str, signal: i32) -> Result<(), Error> {
+    let st = State::load(paths, id)?;
+    let pid = match (st.observed_status(), st.init_pid) {
+        (Status::Running, Some(pid)) => pid,
+        _ => return Err(Error::DiedBeforeStart),
+    };
+    let rpid = rustix::process::Pid::from_raw(pid).ok_or(Error::DiedBeforeStart)?;
+    let signal = sys::Signal::from_named_raw(signal).ok_or(Error::DiedBeforeStart)?;
+    // A frozen process does not see a signal until it thaws; Docker
+    // leaves it frozen, and the signal waiting, and so does this.
+    sys::kill_process(rpid, signal).map_err(|_| Error::DiedBeforeStart)
 }
 
 /// Stop a container: `SIGTERM`, a grace period, then `SIGKILL`.

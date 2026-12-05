@@ -329,6 +329,10 @@ pub struct Network {
     pub bridge: String,
     pub gateway: std::net::Ipv4Addr,
     pub prefix: u8,
+    /// No way out and no way in: its containers reach each other and
+    /// nothing else.
+    #[serde(default)]
+    pub internal: bool,
 }
 
 impl Default for Network {
@@ -338,6 +342,7 @@ impl Default for Network {
             bridge: BRIDGE.into(),
             gateway: GATEWAY,
             prefix: SUBNET_PREFIX,
+            internal: false,
         }
     }
 }

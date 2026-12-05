@@ -1250,6 +1250,14 @@ above the jump and isolation stopped working from the second container
 onwards. That is a real bug this found, and the test now starts a later
 container specifically to catch it coming back.
 
+`network create --internal` makes a network with no way out and no way
+in: two more rules in the same chain drop anything forwarded onto or off
+its bridge, so its containers reach each other and nothing else. It was
+added after an audit found the Docker API accepting `--internal` and
+making an ordinary network — a promise of isolation that was not kept.
+The test stands a second network namespace outside and checks that an
+ordinary network reaches it and an internal one does not.
+
 **Names resolve through `/etc/hosts`, not DNS.** Docker runs a resolver
 at 127.0.0.11 inside each container's network namespace; that needs a
 process living in that namespace, and this engine has no daemon to be

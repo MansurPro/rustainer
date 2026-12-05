@@ -380,6 +380,19 @@ impl Store {
         Some((config, manifest))
     }
 
+    /// When a name was last given to an image here, in seconds since
+    /// 1970: the nearest thing to a date for an image whose config
+    /// records none, as one built reproducibly does not.
+    pub fn tagged_at(&self, reference: &str) -> Option<u64> {
+        let by_reference = Reference::parse(reference)
+            .ok()
+            .map(|r| self.tag_path(&r.store_key()))
+            .filter(|p| p.exists());
+        let tag = by_reference.unwrap_or_else(|| self.tag_path(reference));
+        let at = std::fs::metadata(tag).ok()?.modified().ok()?;
+        Some(at.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs())
+    }
+
     pub fn remove(&self, reference: &str) -> Result<(), Error> {
         // A reference, or the key `list` printed for it.
         //

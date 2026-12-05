@@ -1112,6 +1112,13 @@ fn call(engine: &Engine, headers: &Headers, stream: &mut Stream) -> io::Result<(
             reply(stream, &Pb::default().message(1, &worker()))
         }
         "/moby.buildkit.v1.Control/Info" => reply(stream, &Pb::default().message(1, &version())),
+        // A build here leaves layers in the image store and nothing
+        // else: there is no separate cache to measure or to empty.
+        "/moby.buildkit.v1.Control/DiskUsage" => reply(stream, &Pb::default()),
+        "/moby.buildkit.v1.Control/Prune" => {
+            stream.respond()?;
+            stream.finish(0, "")
+        }
         "/moby.buildkit.v1.Control/Status" => {
             let build = build_for(&string_of(&request, 1));
             stream.respond()?;

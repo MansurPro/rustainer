@@ -369,7 +369,7 @@ check "--filter ancestor= finds what was made from an image" \
     "$(D ps --filter ancestor="$IMG" --format '{{.Names}}' 2>&1 | sort | tr '\n' ' ')" "lab1 lab2 "
 check "--filter network= what is on a network" "$(D ps -q --filter network=nosuchnet 2>&1 | wc -l | tr -d ' ')" "0"
 contains "a filter this engine does not know is refused, not ignored" \
-    "$(D ps --filter before=lab1 2>&1)" "invalid filter"
+    "$(D ps --filter is-task=true 2>&1)" "invalid filter"
 contains "docker top lists what runs inside" "$(D top lab1 2>&1)" "sleep 300"
 sleep 0.5
 check "docker logs --tail gives the last lines only" "$(D logs --tail 1 lab1 2>&1)" "three"
@@ -608,7 +608,109 @@ else
 fi
 
 echo
-echo "16. What is not there says so"
+echo "16. Promises kept, or not made"
+# What the third audit found being accepted and not done.
+D run -d --name sig --network none "$IMG" sh -c 'trap "echo got-usr1" USR1; while :; do sleep 0.2; done' >/dev/null 2>&1
+sleep 1
+D kill -s USR1 sig >/dev/null 2>&1
+for _ in 1 2 3 4 5; do D logs sig 2>&1 | grep -q got-usr1 && break; sleep 0.4; done
+contains "docker kill -s sends that signal" "$(D logs sig 2>&1)" "got-usr1"
+check "and the container, which handled it, is still running" "$(D inspect -f '{{.State.Status}}' sig 2>&1)" "running"
+D kill sig >/dev/null 2>&1
+check "docker kill alone kills it" "$(D inspect -f '{{.State.Status}} {{.State.ExitCode}}' sig 2>&1)" "exited 137"
+D rm -f sig >/dev/null 2>&1
+check "a working directory that is not there is made" \
+    "$(D run --rm --network none -w /made/on/the/way "$IMG" pwd 2>&1)" "/made/on/the/way"
+D run -d --name anon --network none -v /scratch "$IMG" sh -c 'echo kept > /scratch/f; sleep 300' >/dev/null 2>&1
+sleep 0.5
+check "-v with only a destination is a volume made for the container" \
+    "$(D exec anon cat /scratch/f 2>&1) $(D inspect -f '{{(index .Mounts 0).Type}}' anon 2>&1)" "kept volume"
+ANON=$(D inspect -f '{{(index .Mounts 0).Name}}' anon 2>&1)
+D rm -f anon >/dev/null 2>&1
+check "removing the container leaves it" "$(D volume ls -q 2>&1 | grep -c "^$ANON$")" "1"
+D volume rm "$ANON" >/dev/null 2>&1
+D run -d --name anon2 --network none -v /scratch "$IMG" sleep 300 >/dev/null 2>&1
+ANON=$(D inspect -f '{{(index .Mounts 0).Name}}' anon2 2>&1)
+D rm -f -v anon2 >/dev/null 2>&1
+check "docker rm -v takes it too" "$(D volume ls -q 2>&1 | grep -c "^$ANON$")" "0"
+D run --rm --network none -v /scratch "$IMG" true >/dev/null 2>&1
+check "and --rm leaves none behind" "$(D volume ls -q 2>&1 | grep -c '^[0-9a-f]\{64\}$')" "0"
+if "$B" run --rm "$IMG" true >/dev/null 2>&1; then
+    D run -d --name ported -p 127.0.0.1:38081:80 "$IMG" sleep 300 >/dev/null 2>&1
+    check "docker port lists what is published, and where" "$(D port ported 2>&1)" "80/tcp -> 127.0.0.1:38081"
+else
+    skip "docker port: no bridge network for this user to publish from"
+fi
+D rm -f ported >/dev/null 2>&1
+D run -d --name first --network none "$IMG" sleep 300 >/dev/null 2>&1; sleep 1.1
+D run -d --name second --network none "$IMG" sleep 300 >/dev/null 2>&1; sleep 1.1
+D run --name third --network none "$IMG" true >/dev/null 2>&1
+check "docker ps -l is the newest container, running or not" "$(D ps -l --format '{{.Names}}' 2>&1)" "third"
+check "docker ps -n 2 the newest two" "$(D ps -n 2 --format '{{.Names}}' 2>&1 | tr '\n' ' ')" "third second "
+check "--filter since= those made after one" "$(D ps -a --filter since=first --format '{{.Names}}' 2>&1 | grep -E '^(first|second|third)$' | sort | tr '\n' ' ')" "second third "
+check "--filter before= those made before one" "$(D ps -a --filter before=second --format '{{.Names}}' 2>&1 | grep -E '^(first|second|third)$' | tr '\n' ' ')" "first "
+D rm -f first second third >/dev/null 2>&1
+check "docker images NAME finds an image by the name it is typed with" \
+    "$(D images alpine --format '{{.Repository}}' 2>&1 | sort -u)" "alpine"
+check "an image's size is given, not 0B" "$(D images alpine --format '{{.Size}}' 2>&1 | grep -c '^0B$')" "0"
+D run -d --name again --network none --restart on-failure:2 "$IMG" sh -c 'exit 1' >/dev/null 2>&1
+for _ in $(seq 20); do [ "$(D inspect -f '{{.State.Status}} {{.RestartCount}}' again 2>&1)" = "exited 2" ] && break; sleep 0.5; done
+check "docker inspect counts the restarts a policy made" "$(D inspect -f '{{.State.Status}} {{.RestartCount}}' again 2>&1)" "exited 2"
+D rm -f again >/dev/null 2>&1
+D system prune -f >/dev/null 2>&1
+check "docker system prune finishes: there is no build cache apart from the images" "$?" "0"
+D volume create kept >/dev/null 2>&1
+D run --name keeper --network none -v kept:/data "$IMG" true >/dev/null 2>&1
+contains "docker volume rm refuses a volume a container still has" "$(D volume rm kept 2>&1)" "in use"
+D rm -f keeper >/dev/null 2>&1
+check "and removes it once the container is gone" "$(D volume rm kept 2>&1)" "kept"
+contains "a volume asked to be more than a directory is refused" \
+    "$(D volume create --opt type=tmpfs --opt device=tmpfs notadir 2>&1)" "does not implement volume drivers"
+contains "so is a network of a kind this engine has not got" \
+    "$(D network create -d macvlan notabridge 2>&1)" "does not implement the macvlan network driver"
+contains "publishing a UDP port is said not to be done" \
+    "$(D run --rm --network none -p 5353:53/udp "$IMG" true 2>&1)" "only TCP ports are published"
+contains "and so is publishing every exposed port" \
+    "$(D run --rm --network none -P "$IMG" true 2>&1)" "does not implement -P"
+if "$B" run --rm "$IMG" true >/dev/null 2>&1; then
+    D network create --subnet 10.77.5.0/24 plainnet >/dev/null 2>&1
+    D network create --internal closednet >/dev/null 2>&1
+    check "docker network inspect gives the subnet as it was asked for" \
+        "$(D network inspect -f '{{(index .IPAM.Config 0).Subnet}}' plainnet 2>&1)" "10.77.5.0/24"
+    check "and says which network is internal" \
+        "$(D network inspect -f '{{.Internal}}' closednet 2>&1) $(D network inspect -f '{{.Internal}}' plainnet 2>&1)" "true false"
+    # Somewhere that is neither a container nor this machine: another
+    # network namespace, a cable away. Reaching it means being forwarded.
+    NS="s25out$$"
+    if ip netns add "$NS" 2>/dev/null && ip link add "o$$a" type veth peer name "o$$b" 2>/dev/null; then
+        ip link set "o$$b" netns "$NS"
+        ip addr add 10.250.25.1/30 dev "o$$a"; ip link set "o$$a" up
+        ip netns exec "$NS" ip addr add 10.250.25.2/30 dev "o$$b"; ip netns exec "$NS" ip link set "o$$b" up
+        REACH() { D run --rm --network "$1" "$IMG" sh -c 'ping -c 1 -W 2 10.250.25.2 >/dev/null 2>&1 && echo out || echo closed' 2>&1 | tail -1; }
+        if [ "$(REACH plainnet)" = "out" ]; then
+            check "a container on an internal network reaches nothing outside it" "$(REACH closednet)" "closed"
+            D run -d --name inside1 --network closednet "$IMG" sleep 300 >/dev/null 2>&1
+            check "docker network inspect lists who is on a network" \
+                "$(D network inspect -f '{{range .Containers}}{{.Name}} {{end}}' closednet 2>&1)" "inside1 "
+            check "but still reaches the others on it" \
+                "$(D run --rm --network closednet "$IMG" sh -c 'ping -c 1 -W 2 inside1 >/dev/null 2>&1 && echo reached' 2>&1 | tail -1)" "reached"
+            check "and an ordinary network still reaches out afterwards" "$(REACH plainnet)" "out"
+            D rm -f inside1 >/dev/null 2>&1
+        else
+            skip "internal network: nothing outside to reach from here"
+        fi
+        ip link del "o$$a" 2>/dev/null
+    else
+        skip "internal network: no second network namespace to stand outside in"
+    fi
+    ip netns del "$NS" 2>/dev/null
+    D network rm plainnet closednet >/dev/null 2>&1
+else
+    skip "internal network: no bridge network for this user"
+fi
+
+echo
+echo "17. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D plugin ls 2>&1)" "not implemented by rustainer"
 contains "a container that does not exist is Docker's own error" \
