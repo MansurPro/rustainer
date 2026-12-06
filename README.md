@@ -241,6 +241,15 @@ and a read-only `/sys`. A supervisor process owns it and outlives the CLI, so
 `run -d`, `ps` after the CLI exits, exit-code collection and `logs` all work
 without a daemon.
 
+What a container prints is kept in two files, and beside each a record
+of when its bytes arrived, which is where `logs -t`, `--since` and
+`--until` come from. By default all of it is kept. `--log-opt
+max-size=10m` puts a file aside when it reaches that size and begins
+another, and `--log-opt max-file=3` keeps that many, the one being
+written included - which is what a Compose file's `logging: options:`
+asks for, and what stops a container that never stops talking from
+filling the disk. `logs` shows the files kept, oldest first.
+
 Resource limits are cgroup v2 only; v1 is detected and **refused**, never
 silently degraded to no limits. A requested limit that cannot be applied is a
 hard error, because `--memory=512m` accepted and never enforced is how a host

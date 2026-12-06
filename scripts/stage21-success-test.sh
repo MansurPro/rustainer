@@ -793,6 +793,9 @@ check "RUN with one alone runs it as a script, comments and all; with a command 
     "$(mrun heredoc:1 | tr '\n' '|')" "one|for $ARCH_NAME|taken as input|[section]|key=value|tabs taken off|linux/$ARCH_NAME|"
 contains "build --label labels the image" \
     "$(cat "$RUSTAINER_IMAGE_ROOT"/images/*/config.json 2>/dev/null | tr -d ' \n')" '"built-by":"stage21"'
+HIST=$(cat "$RUSTAINER_IMAGE_ROOT"/images/*/config.json 2>/dev/null | tr -d '\n' | tr -s ' ')
+contains "the image records how it was made, an instruction a line" "$HIST" '"created_by": "RUN /bin/sh -c echo \"$TARGETPLATFORM\" > /platform"'
+contains "and which of them made no layer" "$HIST" '"created_by": "CMD cat /script /redirected /etc/app/app.conf /etc/app/other.conf /platform", "empty_layer": true'
 printf 'FROM --platform=linux/s390x %s\nRUN true\n' "$IMG" > "$H/Dockerfile"
 refuses "a stage asked to be for another machine is refused, not built for this one" "is not implemented" \
     timeout 600 "$B" build --network none -t heredoc:2 "$H"

@@ -2049,6 +2049,15 @@ impl Server {
                 host["LogConfig"]["Type"].as_str().unwrap_or("")
             ));
         }
+        for (name, _) in host["LogConfig"]["Config"]
+            .as_object()
+            .into_iter()
+            .flatten()
+        {
+            if !matches!(name.as_str(), "max-size" | "max-file") {
+                out.push(format!("rustainer does not implement --log-opt {name}"));
+            }
+        }
         for (key, flag) in [("PidMode", "--pid"), ("UTSMode", "--uts")] {
             if host[key]
                 .as_str()
@@ -2272,6 +2281,14 @@ impl Server {
         }
         if let Some(n) = host["OomScoreAdj"].as_i64().filter(|n| *n != 0) {
             flag("--oom-score-adj", n.to_string());
+        }
+        for name in ["max-size", "max-file"] {
+            if let Some(v) = host["LogConfig"]["Config"][name]
+                .as_str()
+                .filter(|v| !v.is_empty())
+            {
+                flag("--log-opt", format!("{name}={v}"));
+            }
         }
         if host["PidMode"] == "host" {
             flag("--pid", "host".into());
@@ -2654,6 +2671,41 @@ impl Server {
         // `-t`: a line at a time, each with its time in front. What has
         // been read of a line not yet finished waits here.
         let stamps = truthy(req.param("timestamps"));
+        // The whole log is also the files put aside for their size,
+        // oldest first. Asked for a part of it - the end, or a span of
+        // time - only the file being written is looked in.
+        if replay
+            && since.is_none()
+            && until.is_none()
+            && req.param("tail").is_none_or(|t| t == "all")
+        {
+            for (kind, path) in &files {
+                let mut aside: Vec<(u32, PathBuf)> = (1..=99)
+                    .map(|n| {
+                        let mut name = path.as_os_str().to_owned();
+                        name.push(format!(".{n}"));
+                        (n, PathBuf::from(name))
+                    })
+                    .take_while(|(_, p)| p.exists())
+                    .collect();
+                aside.reverse();
+                for (_, part) in aside {
+                    let bytes = std::fs::read(&part).unwrap_or_default();
+                    if !stamps {
+                        for chunk in bytes.chunks(32 * 1024) {
+                            frame(stream, *kind, chunk)?;
+                        }
+                        continue;
+                    }
+                    let times = log_times(&part);
+                    let mut start = 0u64;
+                    for line in bytes.split_inclusive(|b| *b == b'\n') {
+                        frame(stream, *kind, &stamped(&times, start, line))?;
+                        start += line.len() as u64;
+                    }
+                }
+            }
+        }
         let mut held: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
         // Up to a moment is not a thing to wait past.
         let follow = follow && until.is_none();
@@ -2673,6 +2725,14 @@ impl Server {
                 let Ok(mut f) = std::fs::File::open(path) else {
                     continue;
                 };
+                // Shorter than what has been read of it: it was put
+                // aside for reaching its size, and this is a new one.
+                // ponytail: what was written between the last read and
+                // that moment is in `<log>.1` and is not sent.
+                if f.metadata()?.len() < at[i] {
+                    at[i] = 0;
+                    held[i].clear();
+                }
                 f.seek(SeekFrom::Start(at[i]))?;
                 let times = if stamps { log_times(path) } else { Vec::new() };
                 loop {

@@ -217,6 +217,14 @@ pub struct Config {
     /// image's `STOPSIGNAL`, or `--stop-signal`.
     #[serde(default)]
     pub stop_signal: Option<i32>,
+    /// `--log-opt max-size=`: bytes of output kept in one file before
+    /// it is put aside and a new one begun. `None` keeps everything.
+    #[serde(default)]
+    pub log_max_size: Option<u64>,
+    /// `--log-opt max-file=`: how many files that is, the one being
+    /// written included. One, unless more are asked for.
+    #[serde(default)]
+    pub log_max_files: Option<u32>,
     /// `--oom-score-adj`: how readily the kernel kills it when memory
     /// runs out, from -1000 (never) to 1000 (first).
     #[serde(default)]
@@ -1015,8 +1023,9 @@ pub fn supervise(paths: &Paths, id: &str) -> Result<Exit, Error> {
         }
 
         // --- the steady state ------------------------------------------------
-        let mut out_log = StampedLog::open(&paths.stdout_log(id))?;
-        let mut err_log = StampedLog::open(&paths.stderr_log(id))?;
+        let limit = (config.log_max_size, config.log_max_files.unwrap_or(1));
+        let mut out_log = StampedLog::open(&paths.stdout_log(id), limit)?;
+        let mut err_log = StampedLog::open(&paths.stderr_log(id), limit)?;
         match &pty_master {
             Some(master) => {
                 // Our own copy of the slave goes first, and deliberately:
@@ -1169,33 +1178,74 @@ fn cpath(p: &Path) -> Result<std::ffi::CString, Error> {
 /// million lines a second costs ten index lines a second and not a
 /// million; the price is that timestamps are accurate to a tenth of a
 /// second, which is finer than anybody reads a log at.
+///
+/// With a size limit, a file that has reached it is put aside as
+/// `<log>.1` - the one before it as `.2`, and so on up to the number
+/// kept - and a new one begun. Without one a container that never stops
+/// talking fills the disk, which is the one thing a log must not do.
 pub(crate) struct StampedLog {
+    path: PathBuf,
     file: std::fs::File,
     idx: Option<std::fs::File>,
     offset: u64,
     stamped_at: Option<std::time::Instant>,
+    /// The size a file may reach, and how many files are kept.
+    limit: (Option<u64>, u32),
+}
+
+/// A log file's name with something after it: `.idx`, `.1`, `.1.idx`.
+fn beside(log: &Path, suffix: &str) -> PathBuf {
+    let mut name = log.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
 }
 
 const STAMP_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl StampedLog {
-    fn open(p: &Path) -> std::io::Result<Self> {
+    fn open(p: &Path, limit: (Option<u64>, u32)) -> std::io::Result<Self> {
         let file = log_file(p)?;
         let offset = file.metadata()?.len();
-        let mut name = p.as_os_str().to_owned();
-        name.push(".idx");
         Ok(Self {
+            path: p.to_owned(),
             file,
             // Best effort: a log without times is still a log.
-            idx: log_file(Path::new(&name)).ok(),
+            idx: log_file(&beside(p, ".idx")).ok(),
             offset,
             stamped_at: None,
+            limit,
         })
+    }
+
+    /// Put the full file aside and begin another. Each older one moves
+    /// up a number, and the one past the last kept is gone.
+    fn rotate(&mut self) -> std::io::Result<()> {
+        let kept = self.limit.1.max(1);
+        let aside = |n: u32| beside(&self.path, &format!(".{n}"));
+        for n in (1..kept).rev() {
+            let (from, from_idx) = match n {
+                1 => (self.path.clone(), beside(&self.path, ".idx")),
+                n => (aside(n - 1), beside(&aside(n - 1), ".idx")),
+            };
+            let _ = std::fs::rename(&from_idx, beside(&aside(n), ".idx"));
+            let _ = std::fs::rename(&from, aside(n));
+        }
+        // Only one kept: there is nowhere to put it, and it goes.
+        let _ = std::fs::remove_file(&self.path);
+        let _ = std::fs::remove_file(beside(&self.path, ".idx"));
+        self.file = log_file(&self.path)?;
+        self.idx = log_file(&beside(&self.path, ".idx")).ok();
+        self.offset = 0;
+        self.stamped_at = None;
+        Ok(())
     }
 }
 
 impl Write for StampedLog {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.limit.0.is_some_and(|max| self.offset >= max.max(1)) {
+            self.rotate()?;
+        }
         if self.stamped_at.is_none_or(|t| t.elapsed() >= STAMP_EVERY)
             && let Some(idx) = &mut self.idx
         {
@@ -1904,6 +1954,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_log_at_its_limit_is_put_aside_and_only_so_many_are_kept() {
+        let d = std::env::temp_dir().join(format!("rustainer-logrot-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join("out.log");
+        let mut log = StampedLog::open(&p, (Some(4), 3)).unwrap();
+        for chunk in ["aaaa", "bbbb", "cccc", "dd"] {
+            log.write_all(chunk.as_bytes()).unwrap();
+        }
+        let read = |s: &str| std::fs::read_to_string(beside(&p, s)).unwrap_or_default();
+        assert_eq!(
+            (read(""), read(".1"), read(".2")),
+            ("dd".into(), "cccc".into(), "bbbb".into())
+        );
+        assert!(
+            !beside(&p, ".3").exists(),
+            "three kept, counting the one being written"
+        );
+        assert!(read(".1.idx").starts_with("0 "), "its times went with it");
+        // One kept: nowhere to put the old one.
+        let q = d.join("one.log");
+        let mut log = StampedLog::open(&q, (Some(4), 1)).unwrap();
+        log.write_all(b"aaaa").unwrap();
+        log.write_all(b"b").unwrap();
+        assert_eq!(std::fs::read_to_string(&q).unwrap(), "b");
+        assert!(!beside(&q, ".1").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn the_handshake_round_trips() {
         assert_eq!(decode_handshake(&handshake_ok(4321)), Some(Ok(4321)));
         assert_eq!(
@@ -1958,6 +2038,8 @@ mod tests {
             join_net: None,
             join_ipc: None,
             stop_signal: None,
+            log_max_size: None,
+            log_max_files: None,
             oom_score_adj: None,
             sysctls: Vec::new(),
             rlimits: Vec::new(),

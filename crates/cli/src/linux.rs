@@ -415,6 +415,12 @@ struct RunArgs {
     #[arg(long = "sysctl", value_name = "NAME=VALUE")]
     sysctls: Vec<String>,
 
+    /// Limit what is kept of the container's output: `max-size=10m`
+    /// puts a log file aside when it reaches that, and `max-file=3`
+    /// keeps that many files, the one being written included.
+    #[arg(long = "log-opt", value_name = "NAME=VALUE")]
+    log_opts: Vec<String>,
+
     /// How readily the kernel kills this container when memory runs
     /// out: -1000 (never) to 1000 (first). Lowering it needs root.
     #[arg(long, value_name = "N", allow_hyphen_values = true, value_parser = clap::value_parser!(i32).range(-1000..=1000))]
@@ -748,6 +754,7 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
                     oom_score_adj: None,
+                    log_opts: Vec::new(),
                     detach: true,
                     name: Some(id.clone()),
                     network: "bridge".into(),
@@ -828,6 +835,7 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
                     oom_score_adj: None,
+                    log_opts: Vec::new(),
                     detach: true,
                     privileged: true,
                     name: Some(KUBE.into()),
@@ -2155,6 +2163,21 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         .iter()
         .map(|u| parse_ulimit(u))
         .collect::<Result<Vec<_>>>()?;
+    let mut log_limit = (None, None);
+    for opt in &args.log_opts {
+        match opt.split_once('=') {
+            Some(("max-size", v)) => log_limit.0 = Some(parse_size(v)?),
+            Some(("max-file", v)) => {
+                log_limit.1 = Some(
+                    v.parse::<u32>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .with_context(|| format!("--log-opt max-file={v:?} is not a count"))?,
+                );
+            }
+            _ => bail!("--log-opt {opt:?}: max-size and max-file are the options there are"),
+        }
+    }
     let sysctls = args
         .sysctls
         .iter()
@@ -2246,6 +2269,8 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             .or(image_stop_signal.as_ref())
             .map(|s| parse_signal(s))
             .transpose()?,
+        log_max_size: log_limit.0,
+        log_max_files: log_limit.1,
         oom_score_adj: args.oom_score_adj,
         sysctls,
         rlimits,
@@ -3004,12 +3029,22 @@ fn cmd_logs(paths: &Paths, args: LogsArgs) -> Result<ExitCode> {
     if !paths.dir(&args.id).exists() {
         bail!("no such container: {}", args.id);
     }
-    dump(&paths.stdout_log(&args.id), &mut std::io::stdout())?;
-    dump(&paths.stderr_log(&args.id), &mut std::io::stderr())?;
+    // The files put aside for their size first, oldest first, then the
+    // one being written: together, the log.
+    let whole = |log: PathBuf, out: &mut dyn std::io::Write| -> Result<()> {
+        let aside = |n: u32| PathBuf::from(format!("{}.{n}", log.display()));
+        let kept = (1..=99).take_while(|n| aside(*n).exists()).count() as u32;
+        for n in (1..=kept).rev() {
+            dump(&aside(n), out)?;
+        }
+        dump(&log, out)
+    };
+    whole(paths.stdout_log(&args.id), &mut std::io::stdout())?;
+    whole(paths.stderr_log(&args.id), &mut std::io::stderr())?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn dump(path: &Path, out: &mut impl std::io::Write) -> Result<()> {
+fn dump(path: &Path, out: &mut dyn std::io::Write) -> Result<()> {
     match std::fs::File::open(path) {
         Ok(mut f) => {
             let mut buf = Vec::new();
@@ -4201,6 +4236,7 @@ fn stack_run(paths: &Paths, st: &stack::Stack, args: &StackRunArgs) -> Result<Ex
         network_alias: Vec::new(),
         extra_network: Vec::new(),
         oom_score_adj: None,
+        log_opts: Vec::new(),
         name: Some(id.clone()),
         detach: false,
         network: shared_with(st, svc.network.as_ref()).unwrap_or_else(|| "bridge".into()),
@@ -4456,6 +4492,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
                 network_alias: Vec::new(),
                 extra_network: Vec::new(),
                 oom_score_adj: None,
+                log_opts: Vec::new(),
                 rootfs: None,
                 pull: false,
                 detach: true,
@@ -6194,14 +6231,35 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
 
     // By index, not by iterator: a base image's ONBUILD instructions are
     // inserted after its FROM while the list is being walked.
+    // The instruction in hand, and how many layers there were before it.
+    let mut step: Option<(String, usize)> = None;
     let mut next = 0usize;
     while next < instructions.len() {
         let n = next;
         next += 1;
         let total = instructions.len();
         let ins = &instructions[n].clone();
+        // What the instruction before this one came to, now that it is
+        // done: a line of the image's history, and whether it made a
+        // layer. Here, at the top, because that instruction left by
+        // more than one door.
+        if let Some((what, layers_before)) = step.take()
+            && let Some(history) = &mut built.history
+        {
+            let made = built.diff_ids.len().saturating_sub(layers_before);
+            for _ in 0..made.max(1) {
+                let mut entry = serde_json::json!({ "created_by": what });
+                if made == 0 {
+                    entry["empty_layer"] = true.into();
+                }
+                history.push(entry);
+            }
+        }
         if skipping && !matches!(ins, Instruction::From { .. }) {
             continue;
+        }
+        if !matches!(ins, Instruction::From { .. } | Instruction::Platform(_)) {
+            step = Some((build::describe(ins), built.diff_ids.len()));
         }
         println!("[{}/{}] {}", n + 1, total, build::describe(ins));
         match ins {
@@ -6319,6 +6377,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 if reference == "scratch" {
                     // No base at all: the image is only what is copied in.
                     chain = hash(&["from", "scratch"]);
+                    built.history = Some(Vec::new());
                     continue;
                 }
                 let base = match store.local(&reference) {
@@ -6330,6 +6389,15 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 built = build::Built::default();
                 built.layers = base.layers.clone();
                 base_diff_ids = base.diff_ids.clone();
+                // The base image's own history, if it accounts for its
+                // layers one for one - which is what lets ours follow it.
+                built.history = store
+                    .config_json(&reference)
+                    .and_then(|c| serde_json::from_slice::<serde_json::Value>(&c).ok())
+                    .and_then(|c| c["history"].as_array().cloned())
+                    .filter(|h| {
+                        h.iter().filter(|e| e["empty_layer"] != true).count() == base.diff_ids.len()
+                    });
                 base_descriptors = store
                     .manifest_for(&reference)
                     .map(|m| m.layers)
@@ -6777,6 +6845,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                     network_alias: Vec::new(),
                     extra_network: Vec::new(),
                     oom_score_adj: None,
+                    log_opts: Vec::new(),
                     name: Some(step_id.clone()),
                     layer: built.layers.clone(),
                     network: network.clone(),
@@ -6933,7 +7002,20 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
         let (k, v) = l.split_once('=').unwrap_or((l, ""));
         built.labels.insert(k.to_owned(), v.to_owned());
     }
-    let config = serde_json::json!({
+    // The last instruction's line, which no later one was there to write.
+    if let Some((what, layers_before)) = step.take()
+        && let Some(history) = &mut built.history
+    {
+        let made = built.diff_ids.len().saturating_sub(layers_before);
+        for _ in 0..made.max(1) {
+            let mut entry = serde_json::json!({ "created_by": what });
+            if made == 0 {
+                entry["empty_layer"] = true.into();
+            }
+            history.push(entry);
+        }
+    }
+    let mut config = serde_json::json!({
         // What it was built for: the platform asked for, or this one.
         "architecture": rustainer_image::registry::normalise_arch(
             args.platform
@@ -6968,6 +7050,9 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
         },
         "rootfs": { "type": "layers", "diff_ids": diff_ids },
     });
+    if let Some(history) = &built.history {
+        config["history"] = serde_json::json!(history);
+    }
     let config_bytes = serde_json::to_vec_pretty(&config)?;
     // A reused layer came without its archive. One is only needed to
     // compress the layer for a registry, and only the first time.
