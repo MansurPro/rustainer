@@ -845,6 +845,19 @@ check "the event for its end carries what it exited with" \
 contains "docker rmi keeps an image a container was made from" "$(D commit quiet heldimage:1 >/dev/null 2>&1; D create --name holder2 --network none heldimage:1 true >/dev/null 2>&1; D rmi heldimage:1 2>&1)" "must be forced"
 check "and takes it once forced" "$(D rmi -f heldimage:1 >/dev/null 2>&1; D images -q heldimage 2>&1 | wc -l | tr -d ' ')" "0"
 D rm -f quiet holder2 >/dev/null 2>&1
+D run -d --name envd --network none -e MINE=yes "$IMG" sleep 300 >/dev/null 2>&1
+sleep 0.5
+check "docker inspect lists what a container runs with: the image's variables and its own" \
+    "$(D inspect -f '{{range .Config.Env}}{{println .}}{{end}}' envd 2>&1 | grep -cE '^(PATH=|MINE=yes$)')" "2"
+# Where the container has a cgroup of its own to be counted in.
+if D run -d --name counted --network none --memory 64m "$IMG" sleep 300 >/dev/null 2>&1 \
+    && [ "$(D exec counted cat /sys/fs/cgroup/memory.max 2>/dev/null)" = 67108864 ]; then
+    check "docker stats counts its processes" "$(D stats --no-stream --format '{{.PIDs}}' counted 2>&1)" "1"
+else
+    skip "docker stats PIDs: this user's containers have no cgroup of their own"
+fi
+D rm -f counted >/dev/null 2>&1
+D rm -f envd >/dev/null 2>&1
 D run -d --name source --network none "$IMG" sh -c 'echo carried > /note; sleep 300' >/dev/null 2>&1
 sleep 0.5
 D export source 2>/dev/null | D import --change 'CMD ["cat", "/note"]' - imported:changed >/dev/null 2>&1
