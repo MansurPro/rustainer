@@ -145,6 +145,9 @@ pub struct Config {
     pub memory_reservation: Option<u64>,
     #[serde(default)]
     pub cpus: Option<f64>,
+    /// `--cpu-shares`, as Docker counts them: 1024 is one share.
+    #[serde(default)]
+    pub cpu_shares: Option<u64>,
     #[serde(default)]
     pub pids: Option<u64>,
     /// Capabilities kept in the bounding set, by name. `None` means the
@@ -421,6 +424,11 @@ impl Config {
         Limits {
             memory: self.memory,
             memory_low: self.memory_reservation,
+            // Docker's 2..262144 onto cgroup v2's 1..10000, the way
+            // every runtime has done it since the two scales met.
+            cpu_weight: self
+                .cpu_shares
+                .map(|s| 1 + (s.clamp(2, 262_144) - 2) * 9999 / 262_142),
             cpus: self.cpus,
             pids: self.pids,
             all_controllers: self.privileged,
@@ -1610,6 +1618,8 @@ pub fn attach(pid: i32, a: &Attached) -> Result<(), Error> {
     let configured = (|| -> Result<(), sys::Error> {
         let nl = net::Netlink::open()?;
         let index = net::index_of(&path(peer.clone())?).ok_or(sys::Error::NODEV)?;
+        // Before it is up, so nothing ever hears the random one.
+        nl.request(&net::set_mac(&peer, net::mac_for(ip)))?;
         nl.request(&net::link_up(&peer))?;
         nl.request(&net::add_address(index, ip, a.network.prefix))
     })();
@@ -2086,6 +2096,7 @@ mod tests {
             join_ipc: None,
             stop_signal: None,
             memory_reservation: None,
+            cpu_shares: None,
             dns: Vec::new(),
             dns_search: Vec::new(),
             dns_options: Vec::new(),

@@ -531,6 +531,12 @@ struct RunArgs {
     #[arg(short = 'm', long)]
     memory: Option<String>,
 
+    /// The container's share of the CPU when there is not enough for
+    /// everyone, as Docker counts it: 1024 is one share, 512 half of
+    /// one. Nothing when the machine is idle; --cpus is the limit.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(2..=262_144))]
+    cpu_shares: Option<u64>,
+
     /// Memory the container keeps when the machine runs short, e.g.
     /// 256m: cgroup v2 memory.low. A protection, not a limit.
     #[arg(long)]
@@ -780,6 +786,7 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
                     log_opts: Vec::new(),
                     init: false,
                     memory_reservation: None,
+                    cpu_shares: None,
                     dns: Vec::new(),
                     dns_search: Vec::new(),
                     dns_option: Vec::new(),
@@ -866,6 +873,7 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
                     log_opts: Vec::new(),
                     init: false,
                     memory_reservation: None,
+                    cpu_shares: None,
                     dns: Vec::new(),
                     dns_search: Vec::new(),
                     dns_option: Vec::new(),
@@ -1709,6 +1717,7 @@ fn real_main() -> Result<ExitCode> {
             let limits = rustainer_core::cgroup::Limits {
                 memory,
                 memory_low: None,
+                cpu_weight: None,
                 cpus,
                 pids: pids_limit,
                 all_controllers: false,
@@ -2067,6 +2076,7 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
     // cgroup that is in fact about us.
     let limits_requested = args.memory.is_some()
         || args.memory_reservation.is_some()
+        || args.cpu_shares.is_some()
         || args.cpus.is_some()
         || args.pids_limit.is_some();
     if limits_requested && let Err(e) = rustainer_core::cgroup::enter_own_leaf() {
@@ -2423,6 +2433,7 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             .map(parse_size)
             .transpose()?,
         cpus: args.cpus,
+        cpu_shares: args.cpu_shares,
         pids: args.pids_limit,
         capabilities: resolve_capabilities(&args.cap_add, &args.cap_drop)?,
         user: match args.user.as_ref().or(image_user.as_ref()) {
@@ -6982,6 +6993,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                     log_opts: Vec::new(),
                     init: false,
                     memory_reservation: None,
+                    cpu_shares: None,
                     dns: Vec::new(),
                     dns_search: Vec::new(),
                     dns_option: Vec::new(),
