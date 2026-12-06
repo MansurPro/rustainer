@@ -542,7 +542,12 @@ ADD http://127.0.0.1:18765/file.txt /dl/
 ADD http://127.0.0.1:18765/file.txt /named.txt
 RSEND
 ); RC=$?
+SUM=$(sha256sum < "$SCRATCH/www/file.txt" | cut -d' ' -f1)
+SUM_OUT=$(printf 'ADD --checksum=sha256:%s http://127.0.0.1:18765/file.txt /checked.txt\n' "$SUM" | rfile rest:sum); SUM_RC=$?
+BAD_OUT=$(printf 'ADD --checksum=sha256:%s http://127.0.0.1:18765/file.txt /checked.txt\n' "$(echo other | sha256sum | cut -d' ' -f1)" | rfile rest:badsum 2>&1); BAD_RC=$?
 kill "$WWW" 2>/dev/null
+check "ADD --checksum takes a file that is what it should be" "$SUM_RC $(rrun rest:sum cat /checked.txt)" "0 fetched"
+check "and stops the build at one that is not" "$([ "$BAD_RC" -ne 0 ] && echo stopped) $(echo "$BAD_OUT" | grep -c 'says it must be')" "stopped 1"
 check "ADD of a URL builds" "$RC" "0"
 [ "$RC" -eq 0 ] || echo "$OUT" | tail -3
 check "the file is under the URL's name in a directory" "$(rrun rest:url cat /dl/file.txt)" "fetched"

@@ -64,6 +64,8 @@ pub enum Instruction {
         /// Sources written in the file itself, as here-documents:
         /// `(name, contents)`. Then `sources` are their names.
         inline: Vec<(String, String)>,
+        /// `ADD --checksum=sha256:…`: what a fetched file must be.
+        checksum: Option<String>,
     },
     /// The command that says whether the container is well, as an argv;
     /// empty for `HEALTHCHECK NONE`. Times in seconds.
@@ -498,7 +500,15 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
             "COPY" | "ADD" => {
                 let (flags, rest) = leading_flags(rest);
                 let (mut from, mut chown, mut chmod) = (None, None, None);
+                let mut checksum = None;
                 for f in flags {
+                    if let Some(v) = f.strip_prefix("--checksum=").filter(|_| keyword == "ADD") {
+                        if !v.starts_with("sha256:") {
+                            bail!("{}: --checksum is `sha256:` and the digest", at());
+                        }
+                        checksum = Some(v.to_owned());
+                        continue;
+                    }
                     if let Some(v) = f.strip_prefix("--from=") {
                         from = Some(v.to_owned());
                     } else if let Some(v) = f.strip_prefix("--chown=") {
@@ -553,6 +563,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                     chmod,
                     unpack: keyword == "ADD",
                     inline,
+                    checksum,
                 }
             }
             "ENV" | "LABEL" => {
@@ -771,6 +782,14 @@ mod tests {
     }
 
     #[test]
+    fn add_takes_a_checksum_and_copy_does_not() {
+        let d = parse("FROM a\nADD --checksum=sha256:ab https://x/y /y\n").unwrap();
+        assert!(matches!(&d[1], Instruction::Copy { checksum: Some(c), .. } if c == "sha256:ab"));
+        assert!(parse("FROM a\nADD --checksum=md5:ab https://x/y /y\n").is_err());
+        assert!(parse("FROM a\nCOPY --checksum=sha256:ab y /y\n").is_err());
+    }
+
+    #[test]
     fn from_takes_a_platform() {
         let d = parse("FROM --platform=$BUILDPLATFORM golang AS build\n").unwrap();
         assert!(
@@ -793,6 +812,7 @@ mod tests {
                 chmod: None,
                 unpack: false,
                 inline: Vec::new(),
+                checksum: None,
             }
         );
     }
