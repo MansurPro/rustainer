@@ -817,6 +817,56 @@ else
 fi
 
 echo
+echo "16b. Failing the way Docker fails"
+# A command that is not in the image. This hung for ever with --rm:
+# the client waits for the container to be removed, and nothing ever
+# told it that the container had never begun.
+HAD=$(D ps -a -q 2>&1 | wc -l | tr -d ' ')
+OUT=$(timeout -s KILL 30 "$DOCKER" run --rm --network none "$IMG" nosuchcommand 2>&1); RC=$?
+check "docker run of a command that is not there exits 127, and does not hang" "$RC" "127"
+contains "and says why" "$OUT" "nosuchcommand"
+check "and nothing else" "$(echo "$OUT" | grep -c 'Error waiting')" "0"
+check "and with --rm leaves nothing behind" "$(D ps -a -q 2>&1 | wc -l | tr -d ' ')" "$HAD"
+timeout -s KILL 30 "$DOCKER" run --name nevercame --network none "$IMG" nosuchcommand >/dev/null 2>&1
+check "without --rm it is still there, as created" "$? $(D ps -a --filter name=nevercame --format '{{.State}}' 2>&1)" "127 created"
+contains "exec in a container that was never started says so" "$(D exec nevercame true 2>&1)" "is not running"
+D rm -f nevercame >/dev/null 2>&1
+D run --name quiet --network none "$IMG" sh -c 'echo to-out; echo to-err >&2; exit 3' >/dev/null 2>&1
+check "docker logs gives only the stream that is asked for" \
+    "$(D logs quiet 2>/dev/null | tr '\n' ' ')/$(D logs quiet 2>&1 >/dev/null | tr '\n' ' ')" "to-out /to-err "
+check "docker run -a stderr gets standard error and nothing else" \
+    "$(timeout -s KILL 30 "$DOCKER" run --rm --network none -a stderr "$IMG" sh -c 'echo o; echo e >&2' 2>&1)" "e"
+contains "docker kill of a container that is not running is refused" "$(D kill quiet 2>&1)" "is not running"
+contains "docker inspect of nothing at all says there is no such thing" "$(D inspect nosuchthingatall 2>&1)" "No such object"
+check "the event for its end carries what it exited with" \
+    "$(D events --since 5m --until "$(($(date +%s) + 1))" --filter container=quiet --filter event=die --format '{{.Actor.Attributes.exitCode}}' 2>&1 | tail -1)" "3"
+contains "docker rmi keeps an image a container was made from" "$(D commit quiet heldimage:1 >/dev/null 2>&1; D create --name holder2 --network none heldimage:1 true >/dev/null 2>&1; D rmi heldimage:1 2>&1)" "must be forced"
+check "and takes it once forced" "$(D rmi -f heldimage:1 >/dev/null 2>&1; D images -q heldimage 2>&1 | wc -l | tr -d ' ')" "0"
+D rm -f quiet holder2 >/dev/null 2>&1
+D run -d --name source --network none "$IMG" sh -c 'echo carried > /note; sleep 300' >/dev/null 2>&1
+sleep 0.5
+D export source 2>/dev/null | D import --change 'CMD ["cat", "/note"]' - imported:changed >/dev/null 2>&1
+check "docker import --change gives the image the command it names" \
+    "$(timeout -s KILL 30 "$DOCKER" run --rm --network none imported:changed 2>&1)" "carried"
+D rm -f source >/dev/null 2>&1
+contains "--mount type=bind refuses a source that is not there, where -v would make it" \
+    "$(D run --rm --network none --mount "type=bind,source=$SCRATCH/not-there,target=/m" "$IMG" true 2>&1)" "bind source path does not exist"
+if "$B" run --rm "$IMG" true >/dev/null 2>&1; then
+    D network create --subnet 10.78.3.0/24 fixednet >/dev/null 2>&1
+    D run -d --name fixed1 --network fixednet --ip 10.78.3.50 "$IMG" sleep 300 >/dev/null 2>&1
+    contains "an address a container already has is not given to another" \
+        "$(D run --rm --network fixednet --ip 10.78.3.50 "$IMG" true 2>&1)" "already in use"
+    contains "nor one that is not on the network" \
+        "$(D run --rm --network fixednet --ip 10.99.9.9 "$IMG" true 2>&1)" "is not on the network"
+    check "docker inspect gives a network's gateway and width" \
+        "$(D inspect -f '{{range .NetworkSettings.Networks}}{{.Gateway}}/{{.IPPrefixLen}}{{end}}' fixed1 2>&1)" "10.78.3.1/24"
+    D rm -f fixed1 >/dev/null 2>&1
+    D network rm fixednet >/dev/null 2>&1
+else
+    skip "addresses: no bridge network for this user"
+fi
+
+echo
 echo "17. What is not there says so"
 contains "an unsupported call is named, not hung on or half-answered" \
     "$(D plugin ls 2>&1)" "not implemented by rustainer"
