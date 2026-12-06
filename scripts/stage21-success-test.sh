@@ -789,10 +789,13 @@ key=value
 app.conf
 	tabs taken off
 	other.conf
+COPY --exclude=*.log --exclude=**/skip.txt tree /tree
+COPY --parents tree/deep/kept.log tree/keep.txt /withdirs/
 RUN --mount=type=tmpfs,target=/scratch,size=1m sh -c 'echo gone-after > /scratch/f && cat /scratch/f > /was-there'
 RUN echo "\$TARGETPLATFORM" > /platform
 CMD ["cat", "/script", "/redirected", "/etc/app/app.conf", "/etc/app/other.conf", "/platform"]
 EOF
+mkdir -p "$H/tree/deep"; echo k > "$H/tree/keep.txt"; echo l > "$H/tree/top.log"; echo l > "$H/tree/deep/kept.log"; echo s > "$H/tree/deep/skip.txt"
 OUT=$(timeout 600 "$B" build --network none --label built-by=stage21 -t heredoc:1 "$H" 2>&1); RC=$?
 check "a Dockerfile with here-documents builds" "$RC" "0"
 check "RUN with one alone runs it as a script, comments and all; with a command it is that command's input; COPY writes them as files; and the platform it is for is known" \
@@ -802,6 +805,10 @@ contains "build --label labels the image" \
 check "RUN --mount=type=tmpfs is memory for the step, and not in the image" \
     "$(mrun heredoc:1 sh -c 'cat /was-there; ls /scratch | wc -l')" "gone-after
 0"
+check "COPY --exclude leaves out what its patterns name, each written against the source" \
+    "$(mrun heredoc:1 sh -c 'cd /tree && find . -type f | sort | tr "\n" " "')" "./deep/kept.log ./keep.txt "
+check "COPY --parents keeps the directories each source was named with" \
+    "$(mrun heredoc:1 sh -c 'cd /withdirs && find . -type f | sort | tr "\n" " "')" "./tree/deep/kept.log ./tree/keep.txt "
 HIST=$(cat "$RUSTAINER_IMAGE_ROOT"/images/*/config.json 2>/dev/null | tr -d '\n' | tr -s ' ')
 contains "the image records how it was made, an instruction a line" "$HIST" '"created_by": "RUN /bin/sh -c echo \"$TARGETPLATFORM\" > /platform"'
 contains "and which of them made no layer" "$HIST" '"created_by": "CMD cat /script /redirected /etc/app/app.conf /etc/app/other.conf /platform", "empty_layer": true'

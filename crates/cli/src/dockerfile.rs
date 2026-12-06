@@ -66,6 +66,12 @@ pub enum Instruction {
         inline: Vec<(String, String)>,
         /// `ADD --checksum=sha256:…`: what a fetched file must be.
         checksum: Option<String>,
+        /// `--exclude=<pattern>`: left out of what is copied, each
+        /// written against the source it is beneath.
+        exclude: Vec<String>,
+        /// `--parents`: each source keeps the directories it was named
+        /// with, beneath the destination.
+        parents: bool,
     },
     /// The command that says whether the container is well, as an argv;
     /// empty for `HEALTHCHECK NONE`. Times in seconds.
@@ -501,7 +507,17 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                 let (flags, rest) = leading_flags(rest);
                 let (mut from, mut chown, mut chmod) = (None, None, None);
                 let mut checksum = None;
+                let mut exclude = Vec::new();
+                let mut parents = false;
                 for f in flags {
+                    if f == "--parents" {
+                        parents = true;
+                        continue;
+                    }
+                    if let Some(v) = f.strip_prefix("--exclude=") {
+                        exclude.push(v.to_owned());
+                        continue;
+                    }
                     if let Some(v) = f.strip_prefix("--checksum=").filter(|_| keyword == "ADD") {
                         if !v.starts_with("sha256:") {
                             bail!("{}: --checksum is `sha256:` and the digest", at());
@@ -564,6 +580,8 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                     unpack: keyword == "ADD",
                     inline,
                     checksum,
+                    exclude,
+                    parents,
                 }
             }
             "ENV" | "LABEL" => {
@@ -813,6 +831,8 @@ mod tests {
                 unpack: false,
                 inline: Vec::new(),
                 checksum: None,
+                exclude: Vec::new(),
+                parents: false,
             }
         );
     }
