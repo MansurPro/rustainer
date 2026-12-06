@@ -468,14 +468,22 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                             == only.word =>
                     {
                         let text = only.text();
-                        if text.starts_with("#!") {
-                            bail!(
-                                "{}: a here-document that names its own interpreter (#!) is not \
-                                 implemented; name the interpreter on the RUN line",
-                                at()
-                            );
+                        // One that names its own interpreter is a
+                        // program, not shell text: written out, run as
+                        // itself, and gone before the layer is taken.
+                        match text.starts_with("#!") {
+                            false => Some(text),
+                            true => {
+                                const END: &str = "RUSTAINER_HERE_DOCUMENT";
+                                if text.contains(END) {
+                                    bail!("{}: a here-document may not contain {END}", at());
+                                }
+                                Some(format!(
+                                    "f=/.here-document-$$; cat > \"$f\" <<'{END}'\n{text}{END}\n\
+                                     chmod +x \"$f\"; \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
+                                ))
+                            }
                         }
-                        Some(text)
                     }
                     docs => {
                         let mut text = rest.to_owned();
@@ -791,7 +799,12 @@ mod tests {
                 && inline == &[("conf.ini".to_owned(), "[a]\nb=1\n".to_owned())])
         );
         assert_eq!(argv(&d[4]), "true");
-        assert!(parse("FROM a\nRUN <<EOT\n#!/usr/bin/python\nEOT\n").is_err());
+        let program =
+            argv(&parse("FROM a\nRUN <<EOT\n#!/usr/bin/python\nprint(1)\nEOT\n").unwrap()[1]);
+        assert!(program.contains(
+            "<<'RUSTAINER_HERE_DOCUMENT'\n#!/usr/bin/python\nprint(1)\nRUSTAINER_HERE_DOCUMENT\n"
+        ));
+        assert!(program.ends_with("exit $rc"));
         // `<<<` is the shell's here-string, and none of this.
         assert_eq!(
             argv(&parse("FROM a\nRUN cat <<<hi\n").unwrap()[1]),

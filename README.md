@@ -1103,8 +1103,9 @@ the directory if the image has none.
 Here-documents: `RUN <<EOT` runs what follows as a script, `RUN cat
 <<EOT > file` hands it to the command the way a shell does, and `COPY
 <<name /dest/` writes it as a file of that name. A script that names its
-own interpreter with `#!` is refused, and `$NAME` inside a `COPY`
-here-document is left as written. A file that declares `ARG TARGETARCH`,
+own interpreter with `#!` is written out, run as itself and removed
+before the layer is taken. `$NAME` inside a `COPY` here-document is left
+as written. A file that declares `ARG TARGETARCH`,
 `TARGETPLATFORM`, `BUILDPLATFORM` and the rest is given them without
 anyone passing them, and `FROM --platform=$BUILDPLATFORM` is taken where
 it names the platform the build is for - a stage for some other machine
