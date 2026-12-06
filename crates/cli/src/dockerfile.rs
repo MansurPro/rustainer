@@ -62,8 +62,10 @@ pub enum Instruction {
         /// `ADD`, which unpacks a local tar archive where COPY copies it.
         unpack: bool,
         /// Sources written in the file itself, as here-documents:
-        /// `(name, contents)`. Then `sources` are their names.
-        inline: Vec<(String, String)>,
+        /// `(name, contents, as written)`. Then `sources` are their
+        /// names. Unless as written, a `$NAME` in the contents is
+        /// replaced, as it is anywhere else in the file.
+        inline: Vec<(String, String, bool)>,
         /// `ADD --checksum=sha256:…`: what a fetched file must be.
         checksum: Option<String>,
         /// `--exclude=<pattern>`: left out of what is copied, each
@@ -105,11 +107,14 @@ pub struct Heredoc {
     pub word: String,
     pub body: String,
     pub strip_tabs: bool,
+    /// The word was written in quotes, which means: as written, with
+    /// no `$NAME` in it replaced.
+    pub quoted: bool,
 }
 
 /// The here-documents a line opens, in order: each `<<WORD`, `<<-WORD`
 /// or either with the word in quotes.
-fn heredoc_marks(line: &str) -> Vec<(String, bool)> {
+fn heredoc_marks(line: &str) -> Vec<(String, bool, bool)> {
     let mut out = Vec::new();
     let mut rest = line;
     while let Some(at) = rest.find("<<") {
@@ -125,13 +130,14 @@ fn heredoc_marks(line: &str) -> Vec<(String, bool)> {
             Some(a) => (true, a),
             None => (false, after),
         };
+        let quoted = after.starts_with(['"', '\'']);
         let after = after.trim_start_matches(['"', '\'']);
         let word: String = after
             .chars()
             .take_while(|c| c.is_ascii_alphanumeric() || "_.-".contains(*c))
             .collect();
         if !word.is_empty() {
-            out.push((word, strip_tabs));
+            out.push((word, strip_tabs, quoted));
         }
     }
     out
@@ -187,7 +193,7 @@ fn logical_lines(text: &str) -> Vec<(usize, String, Vec<Heredoc>)> {
                 .to_ascii_uppercase();
             let mut docs = Vec::new();
             if matches!(keyword.as_str(), "RUN" | "COPY" | "ADD") {
-                for (word, strip_tabs) in heredoc_marks(&current) {
+                for (word, strip_tabs, quoted) in heredoc_marks(&current) {
                     // Everything up to a line that is the word alone -
                     // comments and blank lines included: it is not
                     // this file's text any more, it is the document's.
@@ -209,6 +215,7 @@ fn logical_lines(text: &str) -> Vec<(usize, String, Vec<Heredoc>)> {
                         word,
                         body,
                         strip_tabs,
+                        quoted,
                     });
                 }
             }
@@ -468,14 +475,22 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                             == only.word =>
                     {
                         let text = only.text();
-                        if text.starts_with("#!") {
-                            bail!(
-                                "{}: a here-document that names its own interpreter (#!) is not \
-                                 implemented; name the interpreter on the RUN line",
-                                at()
-                            );
+                        // One that names its own interpreter is a
+                        // program, not shell text: written out, run as
+                        // itself, and gone before the layer is taken.
+                        match text.starts_with("#!") {
+                            false => Some(text),
+                            true => {
+                                const END: &str = "RUSTAINER_HERE_DOCUMENT";
+                                if text.contains(END) {
+                                    bail!("{}: a here-document may not contain {END}", at());
+                                }
+                                Some(format!(
+                                    "f=/.here-document-$$; cat > \"$f\" <<'{END}'\n{text}{END}\n\
+                                     chmod +x \"$f\"; \"$f\"; rc=$?; rm -f \"$f\"; exit $rc"
+                                ))
+                            }
                         }
-                        Some(text)
                     }
                     docs => {
                         let mut text = rest.to_owned();
@@ -543,11 +558,9 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                 };
                 // A here-document is a source: a file of that name,
                 // holding what was written.
-                // ponytail: its text is taken as written - `$NAME` in
-                // it is not replaced. Do that when a Dockerfile needs it.
-                let inline: Vec<(String, String)> = heredocs
+                let inline: Vec<(String, String, bool)> = heredocs
                     .iter()
-                    .map(|d| (d.word.clone(), d.text()))
+                    .map(|d| (d.word.clone(), d.text(), d.quoted))
                     .collect();
                 if !inline.is_empty() {
                     if from.is_some() {
@@ -561,7 +574,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                             at()
                         );
                     }
-                    words.extend(inline.iter().map(|(name, _)| name.clone()));
+                    words.extend(inline.iter().map(|(name, _, _)| name.clone()));
                     words.extend(dest);
                 }
                 if words.len() < 2 {
@@ -788,10 +801,15 @@ mod tests {
         assert!(
             matches!(&d[3], Instruction::Copy { sources, dest, inline, .. }
             if sources == &["conf.ini"] && dest == "/etc/app/"
-                && inline == &[("conf.ini".to_owned(), "[a]\nb=1\n".to_owned())])
+                && inline == &[("conf.ini".to_owned(), "[a]\nb=1\n".to_owned(), false)])
         );
         assert_eq!(argv(&d[4]), "true");
-        assert!(parse("FROM a\nRUN <<EOT\n#!/usr/bin/python\nEOT\n").is_err());
+        let program =
+            argv(&parse("FROM a\nRUN <<EOT\n#!/usr/bin/python\nprint(1)\nEOT\n").unwrap()[1]);
+        assert!(program.contains(
+            "<<'RUSTAINER_HERE_DOCUMENT'\n#!/usr/bin/python\nprint(1)\nRUSTAINER_HERE_DOCUMENT\n"
+        ));
+        assert!(program.ends_with("exit $rc"));
         // `<<<` is the shell's here-string, and none of this.
         assert_eq!(
             argv(&parse("FROM a\nRUN cat <<<hi\n").unwrap()[1]),

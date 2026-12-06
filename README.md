@@ -241,6 +241,15 @@ and a read-only `/sys`. A supervisor process owns it and outlives the CLI, so
 `run -d`, `ps` after the CLI exits, exit-code collection and `logs` all work
 without a daemon.
 
+`--init` (a Compose file's `init: true`) makes the container's first
+process a small one of the engine's own: it runs the command as its
+child, passes every signal on to it, and reaps whatever is orphaned to
+it. Without it the command is the first process, where a signal it has
+no handler for is thrown away - which is why stopping such a container
+takes the whole grace period - and nobody reaps. It needs no binary in
+the image: it is the engine's own process that stays, where it would
+otherwise have become the command.
+
 What a container prints is kept in two files, and beside each a record
 of when its bytes arrived, which is where `logs -t`, `--since` and
 `--until` come from. By default all of it is kept. `--log-opt
@@ -1103,8 +1112,9 @@ the directory if the image has none.
 Here-documents: `RUN <<EOT` runs what follows as a script, `RUN cat
 <<EOT > file` hands it to the command the way a shell does, and `COPY
 <<name /dest/` writes it as a file of that name. A script that names its
-own interpreter with `#!` is refused, and `$NAME` inside a `COPY`
-here-document is left as written. A file that declares `ARG TARGETARCH`,
+own interpreter with `#!` is written out, run as itself and removed
+before the layer is taken. `$NAME` inside a `COPY` here-document is
+replaced, unless its word is quoted (`<<"EOT"`). A file that declares `ARG TARGETARCH`,
 `TARGETPLATFORM`, `BUILDPLATFORM` and the rest is given them without
 anyone passing them, and `FROM --platform=$BUILDPLATFORM` is taken where
 it names the platform the build is for - a stage for some other machine

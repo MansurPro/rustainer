@@ -749,6 +749,22 @@ check "the lines kept are in order, across the file put aside and the one being 
 contains "a log option this engine has not got is said so" \
     "$(D run --rm --network none --log-opt compress=true "$IMG" true 2>&1)" "does not implement --log-opt compress"
 D rm -f talker >/dev/null 2>&1
+# --init: a first process that reaps and passes signals on. The command
+# here orphans a child and then becomes something that never reaps.
+D run -d --name reaped --network none --init "$IMG" sh -c '(sleep 0.3 &); exec sleep 300' >/dev/null 2>&1
+D run -d --name unreaped --network none "$IMG" sh -c '(sleep 0.3 &); exec sleep 300' >/dev/null 2>&1
+sleep 1.5
+ZOMBIES='cat /proc/[0-9]*/stat 2>/dev/null | grep -c ") Z "'
+check "with --init what is orphaned in a container is reaped; without, it stays a zombie" \
+    "$(D exec reaped sh -c "$ZOMBIES" 2>&1) $(D exec unreaped sh -c "$ZOMBIES" 2>&1)" "0 1"
+check "the first process is the engine's init, and the command its child" \
+    "$(D exec reaped sh -c 'cat /proc/1/comm; cat /proc/[0-9]*/comm | grep -c "^sleep$"' 2>&1 | tr '\n' ' ')" "rustainer-init 1 "
+T0=$(date +%s); D stop reaped >/dev/null 2>&1; T1=$(date +%s)
+check "a stop is passed on to the command, which ends at once and says by what" \
+    "$([ $((T1 - T0)) -le 3 ] && echo at-once) $(D inspect -f '{{.State.ExitCode}}' reaped 2>&1)" "at-once 143"
+check "its exit status is the command's" \
+    "$(timeout -s KILL 30 "$DOCKER" run --rm --network none --init "$IMG" sh -c 'exit 7' >/dev/null 2>&1; echo $?)" "7"
+D rm -f reaped unreaped >/dev/null 2>&1
 D create -i --name fedlater --network none "$IMG" cat >/dev/null 2>&1
 check "docker start -ai gives a created container its input" \
     "$(echo typed-in | timeout -s KILL 30 "$DOCKER" start -ai fedlater 2>/dev/null)" "typed-in"

@@ -415,6 +415,11 @@ struct RunArgs {
     #[arg(long = "sysctl", value_name = "NAME=VALUE")]
     sysctls: Vec<String>,
 
+    /// Run a small first process that reaps what is orphaned to it and
+    /// passes signals on, with the command as its child.
+    #[arg(long)]
+    init: bool,
+
     /// Limit what is kept of the container's output: `max-size=10m`
     /// puts a log file aside when it reaches that, and `max-file=3`
     /// keeps that many files, the one being written included.
@@ -755,6 +760,7 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
                     extra_network: Vec::new(),
                     oom_score_adj: None,
                     log_opts: Vec::new(),
+                    init: false,
                     detach: true,
                     name: Some(id.clone()),
                     network: "bridge".into(),
@@ -836,6 +842,7 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
                     extra_network: Vec::new(),
                     oom_score_adj: None,
                     log_opts: Vec::new(),
+                    init: false,
                     detach: true,
                     privileged: true,
                     name: Some(KUBE.into()),
@@ -2300,6 +2307,7 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             .or(image_stop_signal.as_ref())
             .map(|s| parse_signal(s))
             .transpose()?,
+        init: args.init,
         log_max_size: log_limit.0,
         log_max_files: log_limit.1,
         oom_score_adj: args.oom_score_adj,
@@ -4268,6 +4276,7 @@ fn stack_run(paths: &Paths, st: &stack::Stack, args: &StackRunArgs) -> Result<Ex
         extra_network: Vec::new(),
         oom_score_adj: None,
         log_opts: Vec::new(),
+        init: false,
         name: Some(id.clone()),
         detach: false,
         network: shared_with(st, svc.network.as_ref()).unwrap_or_else(|| "bridge".into()),
@@ -4524,6 +4533,7 @@ fn stack_up(paths: &Paths, st: &stack::Stack, files: &[PathBuf]) -> Result<ExitC
                 extra_network: Vec::new(),
                 oom_score_adj: None,
                 log_opts: Vec::new(),
+                init: false,
                 rootfs: None,
                 pull: false,
                 detach: true,
@@ -6568,7 +6578,11 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                         let key = format!("here-document-{n}");
                         let dir = staging.join(&key);
                         std::fs::create_dir_all(&dir)?;
-                        for (name, text) in inline {
+                        for (name, text, as_written) in inline {
+                            let text = match as_written {
+                                true => text.clone(),
+                                false => build::expand(text, &vars),
+                            };
                             std::fs::write(dir.join(name), text)
                                 .with_context(|| format!("writing the here-document {name}"))?;
                         }
@@ -6914,6 +6928,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                     extra_network: Vec::new(),
                     oom_score_adj: None,
                     log_opts: Vec::new(),
+                    init: false,
                     name: Some(step_id.clone()),
                     layer: built.layers.clone(),
                     network: network.clone(),

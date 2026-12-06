@@ -201,6 +201,7 @@ pub fn exec(paths: &Paths, id: &str, req: &mut Request) -> Result<Exit, Error> {
     }
 
     let spec = Spec {
+        init: false,
         exe: exe.into(),
         argv: req.argv.iter().map(Into::into).collect(),
         envp: envp.into_iter().map(Into::into).collect(),

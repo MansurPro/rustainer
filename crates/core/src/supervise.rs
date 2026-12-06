@@ -225,6 +225,12 @@ pub struct Config {
     /// written included. One, unless more are asked for.
     #[serde(default)]
     pub log_max_files: Option<u32>,
+    /// `--init`: the container's first process is a small one of this
+    /// engine's that runs the command as its child, passes signals on
+    /// to it, and reaps what is orphaned to it - which the command, as
+    /// first process, would have had to do and usually does not.
+    #[serde(default)]
+    pub init: bool,
     /// `--oom-score-adj`: how readily the kernel kills it when memory
     /// runs out, from -1000 (never) to 1000 (first).
     #[serde(default)]
@@ -364,6 +370,7 @@ impl Config {
             envp: self.envp.iter().map(Into::into).collect(),
             hostname: Some(self.hostname.clone().into()),
             workdir: self.workdir.clone().map(Into::into),
+            init: self.init,
             net_messages: match (self.bridge, &self.ip) {
                 (true, Some(ip)) => {
                     // The container's OWN network, not the default one.
@@ -2038,6 +2045,7 @@ mod tests {
             join_net: None,
             join_ipc: None,
             stop_signal: None,
+            init: false,
             log_max_size: None,
             log_max_files: None,
             oom_score_adj: None,
