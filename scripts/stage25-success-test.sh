@@ -190,8 +190,11 @@ CMD ["cat", "/who", "/ctx/sub/file"]
 EOF
 # The server asks for the classic builder; this keeps a CLI that has
 # BuildKit's plugin installed from reaching for it regardless.
-BUILD_OUT=$(DOCKER_BUILDKIT=0 D build --network none --build-arg WHO=stage25 -t apibuilt:1 "$SCRATCH/ctx" 2>&1)
+BUILD_OUT=$(DOCKER_BUILDKIT=0 D build --network none --build-arg WHO=stage25 -t apibuilt:1 -t apibuilt:also "$SCRATCH/ctx" 2>&1)
 contains "docker build reports the image it tagged" "$BUILD_OUT" "Successfully tagged apibuilt:1"
+check "and gives it every name it was asked to have" \
+    "$(D images --format '{{.Repository}}:{{.Tag}}' 2>&1 | grep -c '^apibuilt:\(1\|also\)$')" "2"
+D rmi apibuilt:also >/dev/null 2>&1
 check "the image runs, with its build argument and its context" \
     "$(D run --rm --network none apibuilt:1 2>/dev/null | tr '\n' ' ')" "built for stage25 from the context "
 check ".dockerignore is honoured" \
@@ -247,6 +250,9 @@ EOF
     contains "docker history says what made each layer of an image built here" \
         "$(D history --no-trunc --format '{{.CreatedBy}}' bklabel:1 2>&1 | head -3 | tr '\n' '|')" "echo from-a-here-document"
     check "a here-document in the Dockerfile is run" "$(D run --rm --network none bklabel:1 cat /h 2>/dev/null)" "from-a-here-document"
+    timeout -s KILL 120 "$DOCKER" build --network none -t twonames:a -t twonames:b "$SCRATCH/ctx" >/dev/null 2>&1
+    check "an image built with two names has both" \
+        "$(D images --format '{{.Repository}}:{{.Tag}}' 2>&1 | grep -c '^twonames:[ab]$')" "2"
     contains "an output this builder cannot write is refused, not skipped" \
         "$(timeout -s KILL 120 "$DOCKER" build --network none --output "type=local,dest=$SCRATCH/out" "$SCRATCH/ctx" 2>&1)" "is not implemented"
     check "and nothing is written" "$(ls "$SCRATCH/out" 2>/dev/null | wc -l | tr -d ' ')" "0"
