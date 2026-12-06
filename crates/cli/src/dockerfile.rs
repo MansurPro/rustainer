@@ -46,6 +46,9 @@ pub enum Instruction {
         binds: Vec<(Option<String>, String, String)>,
         /// `--mount=type=ssh`: the caller's SSH agent, for this step.
         ssh: bool,
+        /// `--mount=type=tmpfs`: a path that is memory for this step,
+        /// as `--tmpfs` takes it - `/path` or `/path:size=N`.
+        tmpfs: Vec<String>,
     },
     Copy {
         sources: Vec<String>,
@@ -61,6 +64,8 @@ pub enum Instruction {
         /// Sources written in the file itself, as here-documents:
         /// `(name, contents)`. Then `sources` are their names.
         inline: Vec<(String, String)>,
+        /// `ADD --checksum=sha256:…`: what a fetched file must be.
+        checksum: Option<String>,
     },
     /// The command that says whether the container is well, as an argv;
     /// empty for `HEALTHCHECK NONE`. Times in seconds.
@@ -380,6 +385,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                 let (flags, rest) = leading_flags(rest);
                 let (mut caches, mut secrets, mut network) = (Vec::new(), Vec::new(), None);
                 let mut binds = Vec::new();
+                let mut tmpfs = Vec::new();
                 let mut ssh = false;
                 for f in flags {
                     if let Some(n) = f.strip_prefix("--network=") {
@@ -424,9 +430,13 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                                 binds.push((opt(&["from"]), source, t));
                             }
                             (Some("ssh"), _) => ssh = true,
+                            (Some("tmpfs"), Some(t)) => tmpfs.push(match opt(&["size"]) {
+                                Some(size) => format!("{t}:size={size}"),
+                                None => t,
+                            }),
                             (kind, _) => bail!(
                                 "{}: RUN --mount of type {} is not implemented; \
-                                 cache, secret, bind and ssh are",
+                                 cache, secret, bind, ssh and tmpfs are",
                                 at(),
                                 kind.unwrap_or("bind")
                             ),
@@ -484,12 +494,21 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                     secrets,
                     binds,
                     ssh,
+                    tmpfs,
                 }
             }
             "COPY" | "ADD" => {
                 let (flags, rest) = leading_flags(rest);
                 let (mut from, mut chown, mut chmod) = (None, None, None);
+                let mut checksum = None;
                 for f in flags {
+                    if let Some(v) = f.strip_prefix("--checksum=").filter(|_| keyword == "ADD") {
+                        if !v.starts_with("sha256:") {
+                            bail!("{}: --checksum is `sha256:` and the digest", at());
+                        }
+                        checksum = Some(v.to_owned());
+                        continue;
+                    }
                     if let Some(v) = f.strip_prefix("--from=") {
                         from = Some(v.to_owned());
                     } else if let Some(v) = f.strip_prefix("--chown=") {
@@ -544,6 +563,7 @@ pub fn parse(text: &str) -> Result<Vec<Instruction>> {
                     chmod,
                     unpack: keyword == "ADD",
                     inline,
+                    checksum,
                 }
             }
             "ENV" | "LABEL" => {
@@ -691,6 +711,7 @@ mod tests {
                 secrets: vec![],
                 binds: vec![],
                 ssh: false,
+                tmpfs: vec![],
             }
         );
     }
@@ -707,6 +728,7 @@ mod tests {
                 secrets: vec![],
                 binds: vec![],
                 ssh: false,
+                tmpfs: vec![],
             }
         );
         // No shell, so `&&` is just two words inside one argument.
@@ -719,6 +741,7 @@ mod tests {
                 secrets: vec![],
                 binds: vec![],
                 ssh: false,
+                tmpfs: vec![],
             }
         );
     }
@@ -759,6 +782,14 @@ mod tests {
     }
 
     #[test]
+    fn add_takes_a_checksum_and_copy_does_not() {
+        let d = parse("FROM a\nADD --checksum=sha256:ab https://x/y /y\n").unwrap();
+        assert!(matches!(&d[1], Instruction::Copy { checksum: Some(c), .. } if c == "sha256:ab"));
+        assert!(parse("FROM a\nADD --checksum=md5:ab https://x/y /y\n").is_err());
+        assert!(parse("FROM a\nCOPY --checksum=sha256:ab y /y\n").is_err());
+    }
+
+    #[test]
     fn from_takes_a_platform() {
         let d = parse("FROM --platform=$BUILDPLATFORM golang AS build\n").unwrap();
         assert!(
@@ -781,6 +812,7 @@ mod tests {
                 chmod: None,
                 unpack: false,
                 inline: Vec::new(),
+                checksum: None,
             }
         );
     }
@@ -789,7 +821,7 @@ mod tests {
     fn instructions_we_do_not_implement_are_refused_by_name() {
         // Not skipped. An image that quietly ignored HEALTHCHECK is not
         // the image the file describes.
-        for line in ["CROSS_BUILD x", "RUN --mount=type=tmpfs,target=/x true"] {
+        for line in ["CROSS_BUILD x", "RUN --mount=type=nfs,target=/x true"] {
             let e = parse(&format!("FROM a\n{line}\n")).unwrap_err().to_string();
             assert!(e.contains("not implemented"), "{line}: {e}");
         }
@@ -831,6 +863,7 @@ mod tests {
                 secrets: vec![],
                 binds: vec![],
                 ssh: false,
+                tmpfs: vec![],
             }
         );
         assert!(

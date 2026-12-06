@@ -1121,7 +1121,9 @@ given is simply absent. `RUN --mount=type=bind,source=…,target=…` lends
 the step a file from the context, or with `from=` from another stage or
 image, without copying it into the layer. `RUN --mount=type=ssh` gives
 the step the caller's SSH agent, and only when the build was started
-with `--ssh default`. `ADD <url>` fetches the file. `ONBUILD` is
+with `--ssh default`. `RUN --mount=type=tmpfs,target=…` is memory for
+the step and nothing of it reaches the layer. `ADD <url>` fetches the
+file, and with `--checksum=sha256:…` stops the build if it is not that file. `ONBUILD` is
 recorded and runs first in a build `FROM` the image, against that
 build's context, once. `STOPSIGNAL` is what `stop` sends before it kills
 (`run --stop-signal` overrides it).

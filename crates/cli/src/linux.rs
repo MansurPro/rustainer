@@ -6521,6 +6521,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 chmod,
                 unpack,
                 inline,
+                checksum,
             } => {
                 // Here-documents: written out, and copied from there
                 // as from a directory given by name.
@@ -6660,7 +6661,22 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                             _ => layer_dir.join(&rel),
                         };
                         build::download(&src, &to)?;
+                        // Asked to be a particular file: it is, or the
+                        // build stops here with nothing of it kept.
+                        if let Some(want) = checksum {
+                            let got = rustainer_image::registry::sha256_hex(&std::fs::read(&to)?);
+                            if got != *want {
+                                cleanup_staging();
+                                bail!("{src} is {got}, and ADD --checksum says it must be {want}");
+                            }
+                        }
                         continue;
+                    }
+                    if checksum.is_some() {
+                        cleanup_staging();
+                        bail!(
+                            "ADD --checksum is for a file fetched from a URL, and {src} is not one"
+                        );
                     }
                     match &from_layers {
                         Some(layers) => found.extend(build::sources_in(layers, &src)?),
@@ -6735,6 +6751,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 secrets,
                 binds,
                 ssh,
+                tmpfs,
             } => {
                 if args.warm.is_some() && binds.iter().any(|b| b.0.is_some()) {
                     cleanup_staging();
@@ -6924,6 +6941,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                         }))
                         .collect(),
                     command: expanded.iter().map(OsString::from).collect(),
+                    tmpfs: tmpfs.clone(),
                     ..Default::default()
                 };
                 let _ = cmd_run(paths, run).with_context(|| format!("running step {}", n + 1))?;

@@ -104,7 +104,7 @@ echo "1. The file is read before anything is built"
 printf 'FROM %s\nFROB x\n' "$IMG" > "$CTX/Dockerfile"
 refuses "an unknown instruction is named" "not a Dockerfile instruction" \
     "$B" build --network none -t x:1 "$CTX"
-printf 'FROM %s\nRUN --mount=type=tmpfs,target=/x true\n' "$IMG" > "$CTX/Dockerfile"
+printf 'FROM %s\nRUN --mount=type=nfs,target=/x true\n' "$IMG" > "$CTX/Dockerfile"
 refuses "an instruction we do not implement is refused, not skipped" "not implemented" \
     "$B" build --network none -t x:1 "$CTX"
 printf 'RUN true\n' > "$CTX/Dockerfile"
@@ -542,7 +542,12 @@ ADD http://127.0.0.1:18765/file.txt /dl/
 ADD http://127.0.0.1:18765/file.txt /named.txt
 RSEND
 ); RC=$?
+SUM=$(sha256sum < "$SCRATCH/www/file.txt" | cut -d' ' -f1)
+SUM_OUT=$(printf 'ADD --checksum=sha256:%s http://127.0.0.1:18765/file.txt /checked.txt\n' "$SUM" | rfile rest:sum); SUM_RC=$?
+BAD_OUT=$(printf 'ADD --checksum=sha256:%s http://127.0.0.1:18765/file.txt /checked.txt\n' "$(echo other | sha256sum | cut -d' ' -f1)" | rfile rest:badsum 2>&1); BAD_RC=$?
 kill "$WWW" 2>/dev/null
+check "ADD --checksum takes a file that is what it should be" "$SUM_RC $(rrun rest:sum cat /checked.txt)" "0 fetched"
+check "and stops the build at one that is not" "$([ "$BAD_RC" -ne 0 ] && echo stopped) $(echo "$BAD_OUT" | grep -c 'says it must be')" "stopped 1"
 check "ADD of a URL builds" "$RC" "0"
 [ "$RC" -eq 0 ] || echo "$OUT" | tail -3
 check "the file is under the URL's name in a directory" "$(rrun rest:url cat /dl/file.txt)" "fetched"
@@ -720,7 +725,7 @@ check "one ENV sets several variables" "$(rrun rest:3 cat /env-pairs)" "1/two wo
 check "and each is in the image's environment" "$(rrun rest:3 sh -c 'echo "$B"')" "two words"
 contains "--check reads a file and builds nothing" \
     "$("$B" build --check "$R" 2>&1)" "nothing this engine refuses"
-printf 'FROM %s\nRUN --mount=type=tmpfs,target=/x true\n' "$IMG" > "$R/Dockerfile"
+printf 'FROM %s\nRUN --mount=type=nfs,target=/x true\n' "$IMG" > "$R/Dockerfile"
 refuses "and says what is wrong with one" "not implemented" "$B" build --check "$R"
 refuses "a build with no name is refused" "needs a name" "$B" build "$R"
 
@@ -784,6 +789,7 @@ key=value
 app.conf
 	tabs taken off
 	other.conf
+RUN --mount=type=tmpfs,target=/scratch,size=1m sh -c 'echo gone-after > /scratch/f && cat /scratch/f > /was-there'
 RUN echo "\$TARGETPLATFORM" > /platform
 CMD ["cat", "/script", "/redirected", "/etc/app/app.conf", "/etc/app/other.conf", "/platform"]
 EOF
@@ -793,6 +799,9 @@ check "RUN with one alone runs it as a script, comments and all; with a command 
     "$(mrun heredoc:1 | tr '\n' '|')" "one|for $ARCH_NAME|taken as input|[section]|key=value|tabs taken off|linux/$ARCH_NAME|"
 contains "build --label labels the image" \
     "$(cat "$RUSTAINER_IMAGE_ROOT"/images/*/config.json 2>/dev/null | tr -d ' \n')" '"built-by":"stage21"'
+check "RUN --mount=type=tmpfs is memory for the step, and not in the image" \
+    "$(mrun heredoc:1 sh -c 'cat /was-there; ls /scratch | wc -l')" "gone-after
+0"
 HIST=$(cat "$RUSTAINER_IMAGE_ROOT"/images/*/config.json 2>/dev/null | tr -d '\n' | tr -s ' ')
 contains "the image records how it was made, an instruction a line" "$HIST" '"created_by": "RUN /bin/sh -c echo \"$TARGETPLATFORM\" > /platform"'
 contains "and which of them made no layer" "$HIST" '"created_by": "CMD cat /script /redirected /etc/app/app.conf /etc/app/other.conf /platform", "empty_layer": true'
