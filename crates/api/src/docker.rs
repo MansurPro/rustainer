@@ -2101,21 +2101,6 @@ impl Server {
         let mut out = Vec::new();
         for (key, flag, instead) in [
             (
-                "Dns",
-                "--dns",
-                "the container uses this machine's resolvers",
-            ),
-            (
-                "DnsSearch",
-                "--dns-search",
-                "the container uses this machine's search domains",
-            ),
-            (
-                "DnsOptions",
-                "--dns-option",
-                "the container uses this machine's resolver options",
-            ),
-            (
                 "GroupAdd",
                 "--group-add",
                 "the user has only its own groups",
@@ -2134,11 +2119,6 @@ impl Server {
                 "CpuShares",
                 "--cpu-shares",
                 "the container has the default CPU weight",
-            ),
-            (
-                "MemoryReservation",
-                "--memory-reservation",
-                "no soft limit is set",
             ),
             (
                 "OomKillDisable",
@@ -2351,6 +2331,9 @@ impl Server {
         if let Some(m) = host["Memory"].as_u64().filter(|m| *m > 0) {
             flag("--memory", m.to_string());
         }
+        if let Some(m) = host["MemoryReservation"].as_u64().filter(|m| *m > 0) {
+            flag("--memory-reservation", m.to_string());
+        }
         if let Some(n) = host["NanoCpus"].as_u64().filter(|n| *n > 0) {
             flag("--cpus", (n as f64 / 1e9).to_string());
         }
@@ -2501,6 +2484,16 @@ impl Server {
         }
         if host["Init"] == true {
             a.push("--init".into());
+        }
+        for (key, flag) in [
+            ("Dns", "--dns"),
+            ("DnsSearch", "--dns-search"),
+            ("DnsOptions", "--dns-option"),
+        ] {
+            for value in strs(&host[key]) {
+                a.push(flag.into());
+                a.push(value);
+            }
         }
         if no_healthcheck {
             a.push("--no-healthcheck".into());

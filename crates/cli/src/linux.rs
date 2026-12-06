@@ -415,6 +415,19 @@ struct RunArgs {
     #[arg(long = "sysctl", value_name = "NAME=VALUE")]
     sysctls: Vec<String>,
 
+    /// A resolver for the container to ask, instead of this machine's.
+    /// Repeatable.
+    #[arg(long, value_name = "ADDRESS")]
+    dns: Vec<std::net::IpAddr>,
+
+    /// A domain short names are tried in. Repeatable.
+    #[arg(long = "dns-search", value_name = "DOMAIN")]
+    dns_search: Vec<String>,
+
+    /// A resolver option, such as `ndots:2`. Repeatable.
+    #[arg(long = "dns-option", value_name = "OPTION")]
+    dns_option: Vec<String>,
+
     /// Run a small first process that reaps what is orphaned to it and
     /// passes signals on, with the command as its child.
     #[arg(long)]
@@ -517,6 +530,11 @@ struct RunArgs {
     /// Memory limit, e.g. 512m, 2g. Enforced by cgroup v2 memory.max.
     #[arg(short = 'm', long)]
     memory: Option<String>,
+
+    /// Memory the container keeps when the machine runs short, e.g.
+    /// 256m: cgroup v2 memory.low. A protection, not a limit.
+    #[arg(long)]
+    memory_reservation: Option<String>,
 
     /// CPU limit as a fraction of one CPU, e.g. 1.5. Absolute, not a share:
     /// a container at --cpus=0.5 is throttled to half a CPU even on an idle
@@ -761,6 +779,10 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
                     oom_score_adj: None,
                     log_opts: Vec::new(),
                     init: false,
+                    memory_reservation: None,
+                    dns: Vec::new(),
+                    dns_search: Vec::new(),
+                    dns_option: Vec::new(),
                     detach: true,
                     name: Some(id.clone()),
                     network: "bridge".into(),
@@ -843,6 +865,10 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
                     oom_score_adj: None,
                     log_opts: Vec::new(),
                     init: false,
+                    memory_reservation: None,
+                    dns: Vec::new(),
+                    dns_search: Vec::new(),
+                    dns_option: Vec::new(),
                     detach: true,
                     privileged: true,
                     name: Some(KUBE.into()),
@@ -1682,6 +1708,7 @@ fn real_main() -> Result<ExitCode> {
             }
             let limits = rustainer_core::cgroup::Limits {
                 memory,
+                memory_low: None,
                 cpus,
                 pids: pids_limit,
                 all_controllers: false,
@@ -2038,8 +2065,10 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
     // `cgroup.subtree_control` cannot be written for a cgroup that holds
     // processes - so every limit is refused with a message about a busy
     // cgroup that is in fact about us.
-    let limits_requested =
-        args.memory.is_some() || args.cpus.is_some() || args.pids_limit.is_some();
+    let limits_requested = args.memory.is_some()
+        || args.memory_reservation.is_some()
+        || args.cpus.is_some()
+        || args.pids_limit.is_some();
     if limits_requested && let Err(e) = rustainer_core::cgroup::enter_own_leaf() {
         // Stage 11: rootless this is the normal case, not a malfunction.
         // A limit accepted and never enforced is how a host OOMs three
@@ -2307,6 +2336,9 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             .or(image_stop_signal.as_ref())
             .map(|s| parse_signal(s))
             .transpose()?,
+        dns: args.dns.iter().map(ToString::to_string).collect(),
+        dns_search: resolver_words("--dns-search", &args.dns_search)?,
+        dns_options: resolver_words("--dns-option", &args.dns_option)?,
         init: args.init,
         log_max_size: log_limit.0,
         log_max_files: log_limit.1,
@@ -2385,6 +2417,11 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
             )
         },
         memory: args.memory.as_deref().map(parse_size).transpose()?,
+        memory_reservation: args
+            .memory_reservation
+            .as_deref()
+            .map(parse_size)
+            .transpose()?,
         cpus: args.cpus,
         pids: args.pids_limit,
         capabilities: resolve_capabilities(&args.cap_add, &args.cap_drop)?,
@@ -3462,6 +3499,21 @@ fn volumes_root() -> PathBuf {
 /// the only rule that can work, because `data` is a perfectly good
 /// directory name and a perfectly good volume name, and the engine has to
 /// pick one without asking.
+/// Words for a line of `resolv.conf`: nothing that could start another
+/// line, or be anything but one word.
+fn resolver_words(flag: &str, words: &[String]) -> Result<Vec<String>> {
+    for w in words {
+        if w.is_empty()
+            || !w
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "-_.:".contains(c))
+        {
+            bail!("{flag} {w:?} is not a word a resolver file can hold");
+        }
+    }
+    Ok(words.to_vec())
+}
+
 fn parse_volume(spec: &str) -> Result<rustainer_core::mount::VolumeMount> {
     let parts: Vec<&str> = spec.split(':').collect();
     let (src, dst, opts) = match parts.as_slice() {
@@ -6929,6 +6981,10 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                     oom_score_adj: None,
                     log_opts: Vec::new(),
                     init: false,
+                    memory_reservation: None,
+                    dns: Vec::new(),
+                    dns_search: Vec::new(),
+                    dns_option: Vec::new(),
                     name: Some(step_id.clone()),
                     layer: built.layers.clone(),
                     network: network.clone(),
