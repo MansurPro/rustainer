@@ -241,6 +241,15 @@ and a read-only `/sys`. A supervisor process owns it and outlives the CLI, so
 `run -d`, `ps` after the CLI exits, exit-code collection and `logs` all work
 without a daemon.
 
+`--init` (a Compose file's `init: true`) makes the container's first
+process a small one of the engine's own: it runs the command as its
+child, passes every signal on to it, and reaps whatever is orphaned to
+it. Without it the command is the first process, where a signal it has
+no handler for is thrown away - which is why stopping such a container
+takes the whole grace period - and nobody reaps. It needs no binary in
+the image: it is the engine's own process that stays, where it would
+otherwise have become the command.
+
 What a container prints is kept in two files, and beside each a record
 of when its bytes arrived, which is where `logs -t`, `--since` and
 `--until` come from. By default all of it is kept. `--log-opt

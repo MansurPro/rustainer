@@ -2115,7 +2115,6 @@ impl Server {
                 "--dns-option",
                 "the container uses this machine's resolver options",
             ),
-            ("Init", "--init", "the command runs as PID 1 itself"),
             (
                 "GroupAdd",
                 "--group-add",
@@ -2499,6 +2498,9 @@ impl Server {
         }
         if host["Privileged"] == true {
             a.push("--privileged".into());
+        }
+        if host["Init"] == true {
+            a.push("--init".into());
         }
         if no_healthcheck {
             a.push("--no-healthcheck".into());

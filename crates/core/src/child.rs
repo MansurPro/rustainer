@@ -150,6 +150,8 @@ pub struct ChildPlan {
     /// working directory turns out not to be there. Built here because
     /// the child cannot allocate a path.
     workdir_chain: Vec<CString>,
+    /// Stay as the first process and run the command as a child.
+    init: bool,
     /// Namespaces to **join**, in order, before anything else (`exec`).
     ///
     /// Empty for a container being created. For `exec` this is where the
@@ -214,6 +216,7 @@ pub struct ChildSpec<'a> {
     pub envp: &'a [OsString],
     pub hostname: Option<&'a OsStr>,
     pub workdir: Option<&'a OsStr>,
+    pub init: bool,
     pub mounts: Option<mount::MountPlan>,
     pub join: Vec<OwnedFd>,
     pub cgroup_ns: bool,
@@ -246,6 +249,7 @@ impl ChildPlan {
             envp,
             hostname,
             workdir,
+            init,
             mounts,
             join,
             cgroup_ns,
@@ -330,6 +334,7 @@ impl ChildPlan {
             hostname,
             workdir,
             workdir_chain,
+            init,
             join,
             cgroup_ns,
             loopback,
@@ -551,11 +556,80 @@ pub unsafe fn child_main(plan: &ChildPlan) -> ! {
         let _ = sys::write(w, &[0u8]);
     }
 
+    // 11b. `--init`: stay, as the first process, and let a child be the
+    //    command. Every signal is blocked first and waited for instead:
+    //    a first process's unhandled signals are thrown away, but a
+    //    blocked one is kept - and the child's exit must not be missed
+    //    between the fork and the wait.
+    if plan.init {
+        // SAFETY: plain syscalls on stack data, in a process with one
+        // thread; nothing here allocates.
+        unsafe {
+            let mut all: libc::sigset_t = core::mem::zeroed();
+            let mut before: libc::sigset_t = core::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::sigprocmask(libc::SIG_SETMASK, &all, &mut before);
+            match libc::fork() {
+                // The command: its signals as they were.
+                0 => {
+                    libc::sigprocmask(libc::SIG_SETMASK, &before, core::ptr::null_mut());
+                }
+                -1 => fail(plan, Step::Execve, 1, sys::last_errno()),
+                child => reap_for(plan, child, &all),
+            }
+        }
+    }
+
     // 12. Become the container command. `err_tx` is O_CLOEXEC, so a successful
     //    execve closes it and the parent sees EOF — that, and not a success
     //    message, is how the parent learns this worked.
     let e = unsafe { sys::execve(plan.exe, plan.argv.as_ptr(), plan.envp.as_ptr()) };
     fail(plan, Step::Execve, 0, e)
+}
+
+/// The whole of `--init`: wait for signals; a child's end is reaped,
+/// and when it is the command's, that is this process's end too, with
+/// its status; anything else is passed on to the command.
+///
+/// # Safety
+/// Called in the forked first process of a container, single-threaded.
+unsafe fn reap_for(plan: &ChildPlan, command: libc::pid_t, all: &libc::sigset_t) -> ! {
+    unsafe {
+        // Whatever this process still holds open would be held open for
+        // as long as the container lives - the pipe the parent learns
+        // of the exec by, above all. The standard three stay.
+        // Named for what it is, where `ps` in the container shows it.
+        libc::prctl(libc::PR_SET_NAME, c"rustainer-init".as_ptr());
+        if libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32) != 0 {
+            let _ = libc::close(plan.err_tx.as_raw_fd());
+        }
+        loop {
+            let mut info: libc::siginfo_t = core::mem::zeroed();
+            let signal = libc::sigwaitinfo(all, &mut info);
+            if signal != libc::SIGCHLD {
+                if signal > 0 {
+                    libc::kill(command, signal);
+                }
+                continue;
+            }
+            // One SIGCHLD may stand for several children.
+            loop {
+                let mut status = 0;
+                let gone = libc::waitpid(-1, &mut status, libc::WNOHANG);
+                if gone <= 0 {
+                    break;
+                }
+                if gone == command {
+                    // Killed by a signal is 128 and the signal, as a
+                    // shell reports it.
+                    sys::exit_immediately(match libc::WIFSIGNALED(status) {
+                        true => 128 + libc::WTERMSIG(status),
+                        false => libc::WEXITSTATUS(status),
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Report and leave. One `write(2)` of a stack array, then `_exit`.

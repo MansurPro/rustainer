@@ -153,6 +153,9 @@ pub struct Spec {
     pub hostname: Option<OsString>,
     /// The image's `WorkingDir`, if it has one.
     pub workdir: Option<OsString>,
+    /// `--init`: the first process stays as a reaper and runs the
+    /// command as its child.
+    pub init: bool,
     /// Pre-built rtnetlink messages the container's init sends to
     /// configure its own interface. Built in the parent because the child
     /// cannot allocate.
@@ -403,6 +406,7 @@ pub fn spawn(spec: &Spec, mounts: Option<MountPlan>, attach: Attach<'_>) -> Resu
             envp: &spec.envp,
             hostname,
             workdir: spec.workdir.as_deref(),
+            init: spec.init,
             mounts,
             join,
             cgroup_ns: cgroup_fd.is_some(),
@@ -627,6 +631,7 @@ impl Spec {
             envp: inherited_env(),
             hostname: None,
             workdir: None,
+            init: false,
             net_messages: Vec::new(),
             namespaces: Namespaces::STAGE1,
         }
