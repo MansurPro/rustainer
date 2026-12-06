@@ -757,6 +757,12 @@ check "the lines kept are in order, across the file put aside and the one being 
 contains "a log option this engine has not got is said so" \
     "$(D run --rm --network none --log-opt compress=true "$IMG" true 2>&1)" "does not implement --log-opt compress"
 D rm -f talker >/dev/null 2>&1
+if [ "$(D run --rm --network none "$IMG" sh -c 'cat /proc/self/setgroups 2>/dev/null')" != "deny" ]; then
+    check "--group-add puts the user in more groups, by number or by the image's name for one" \
+        "$(D run --rm --network none --user 1000:1000 --group-add 4242 --group-add audio "$IMG" id -G 2>&1)" "1000 18 4242"
+else
+    skip "--group-add: this user cannot have more than one group"
+fi
 # --init: a first process that reaps and passes signals on. The command
 # here orphans a child and then becomes something that never reaps.
 D run -d --name reaped --network none --init "$IMG" sh -c '(sleep 0.3 &); exec sleep 300' >/dev/null 2>&1
