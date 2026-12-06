@@ -2116,11 +2116,6 @@ impl Server {
                 "the container may use any memory node",
             ),
             (
-                "CpuShares",
-                "--cpu-shares",
-                "the container has the default CPU weight",
-            ),
-            (
                 "OomKillDisable",
                 "--oom-kill-disable",
                 "the container can be killed for memory",
@@ -2330,6 +2325,9 @@ impl Server {
         }
         if let Some(m) = host["Memory"].as_u64().filter(|m| *m > 0) {
             flag("--memory", m.to_string());
+        }
+        if let Some(n) = host["CpuShares"].as_u64().filter(|n| *n >= 2) {
+            flag("--cpu-shares", n.to_string());
         }
         if let Some(m) = host["MemoryReservation"].as_u64().filter(|m| *m > 0) {
             flag("--memory-reservation", m.to_string());

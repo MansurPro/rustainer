@@ -596,7 +596,7 @@ check "and the check that was asked for" "$(D inspect -f '{{index .Config.Health
 check "docker ps --filter health= lists by verdict" "$(D ps --filter health=healthy --format '{{.Names}}' 2>&1)" "checked"
 D rm -f checked >/dev/null 2>&1
 contains "an option this engine has no way to honour is said so, not dropped" \
-    "$(D run --rm --network none --cpu-shares 512 "$IMG" true 2>&1)" "does not implement --cpu-shares"
+    "$(D run --rm --network none --cpuset-mems 0 "$IMG" true 2>&1)" "does not implement --cpuset-mems"
 contains "each of them" "$(D run --rm --network none --init --cpuset-cpus 0 "$IMG" true 2>&1 | tr '\n' ' ')" "--cpuset-cpus"
 check "and a plain run is given no warnings" "$(D run --rm --network none "$IMG" echo quiet 2>&1)" "quiet"
 
@@ -613,6 +613,10 @@ if D run -d --name limited --network none --memory 64m "$IMG" sleep 300 >/dev/nu
     D stop -t 1 limited >/dev/null 2>&1; D start limited >/dev/null 2>&1
     check "the new limits are the ones it starts with next time" \
         "$(D exec limited cat /sys/fs/cgroup/memory.max 2>&1)" "134217728"
+    D run -d --name shared --network none --cpu-shares 512 "$IMG" sleep 300 >/dev/null 2>&1
+    check "--cpu-shares is the container's weight when CPUs are short" \
+        "$(D exec shared cat /sys/fs/cgroup/cpu.weight 2>&1)" "20"
+    D rm -f shared >/dev/null 2>&1
     D run -d --name reserved --network none --memory-reservation 32m "$IMG" sleep 300 >/dev/null 2>&1
     check "--memory-reservation is memory the container keeps when the machine is short" \
         "$(D exec reserved cat /sys/fs/cgroup/memory.low 2>&1)" "33554432"

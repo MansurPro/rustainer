@@ -98,6 +98,9 @@ pub struct Limits {
     pub memory_low: Option<u64>,
     /// Fractional CPUs, to `cpu.max` as `"$((cpus*100000)) 100000"`.
     pub cpus: Option<f64>,
+    /// A share of the CPU when there is not enough to go round, to
+    /// `cpu.weight` (1 to 10000; 100 is what everything starts with).
+    pub cpu_weight: Option<u64>,
     /// Tasks — threads, not processes — to `pids.max`.
     pub pids: Option<u64>,
     /// Hand the container every controller the parent has, not just the
@@ -112,6 +115,7 @@ impl Limits {
         self.memory.is_some()
             || self.memory_low.is_some()
             || self.cpus.is_some()
+            || self.cpu_weight.is_some()
             || self.pids.is_some()
     }
     /// The controllers these limits need enabled.
@@ -120,7 +124,7 @@ impl Limits {
         if self.memory.is_some() || self.memory_low.is_some() {
             c.push("memory");
         }
-        if self.cpus.is_some() {
+        if self.cpus.is_some() || self.cpu_weight.is_some() {
             c.push("cpu");
         }
         if self.pids.is_some() {
@@ -355,6 +359,9 @@ impl Cgroup {
             if self.dir.join("memory.swap.max").exists() {
                 let _ = self.write_limit("memory", "memory.swap.max", "0");
             }
+        }
+        if let Some(weight) = limits.cpu_weight {
+            self.write_limit("cpu", "cpu.weight", &weight.clamp(1, 10_000).to_string())?;
         }
         if let Some(cpus) = limits.cpus {
             // "$MAX $PERIOD", both microseconds, default period 100000.

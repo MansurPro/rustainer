@@ -245,7 +245,8 @@ without a daemon.
 resolver file holds, in place of this machine's resolvers.
 `--memory-reservation` is cgroup v2's `memory.low`: memory the container
 keeps when the machine runs short. A protection, where `--memory` is a
-limit.
+limit. `--cpu-shares` is `cpu.weight`, likewise: a share when CPUs are
+short, where `--cpus` is the limit.
 
 `--init` (a Compose file's `init: true`) makes the container's first
 process a small one of the engine's own: it runs the command as its
