@@ -241,6 +241,12 @@ and a read-only `/sys`. A supervisor process owns it and outlives the CLI, so
 `run -d`, `ps` after the CLI exits, exit-code collection and `logs` all work
 without a daemon.
 
+`--dns`, `--dns-search` and `--dns-option` say what the container's
+resolver file holds, in place of this machine's resolvers.
+`--memory-reservation` is cgroup v2's `memory.low`: memory the container
+keeps when the machine runs short. A protection, where `--memory` is a
+limit.
+
 `--init` (a Compose file's `init: true`) makes the container's first
 process a small one of the engine's own: it runs the command as its
 child, passes every signal on to it, and reaps whatever is orphaned to

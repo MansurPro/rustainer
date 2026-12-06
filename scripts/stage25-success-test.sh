@@ -596,7 +596,7 @@ check "and the check that was asked for" "$(D inspect -f '{{index .Config.Health
 check "docker ps --filter health= lists by verdict" "$(D ps --filter health=healthy --format '{{.Names}}' 2>&1)" "checked"
 D rm -f checked >/dev/null 2>&1
 contains "an option this engine has no way to honour is said so, not dropped" \
-    "$(D run --rm --network none --dns 9.9.9.9 "$IMG" true 2>&1)" "does not implement --dns"
+    "$(D run --rm --network none --cpu-shares 512 "$IMG" true 2>&1)" "does not implement --cpu-shares"
 contains "each of them" "$(D run --rm --network none --init --cpuset-cpus 0 "$IMG" true 2>&1 | tr '\n' ' ')" "--cpuset-cpus"
 check "and a plain run is given no warnings" "$(D run --rm --network none "$IMG" echo quiet 2>&1)" "quiet"
 
@@ -613,6 +613,10 @@ if D run -d --name limited --network none --memory 64m "$IMG" sleep 300 >/dev/nu
     D stop -t 1 limited >/dev/null 2>&1; D start limited >/dev/null 2>&1
     check "the new limits are the ones it starts with next time" \
         "$(D exec limited cat /sys/fs/cgroup/memory.max 2>&1)" "134217728"
+    D run -d --name reserved --network none --memory-reservation 32m "$IMG" sleep 300 >/dev/null 2>&1
+    check "--memory-reservation is memory the container keeps when the machine is short" \
+        "$(D exec reserved cat /sys/fs/cgroup/memory.low 2>&1)" "33554432"
+    D rm -f reserved >/dev/null 2>&1
     contains "a restart policy is taken, and said to be for the next start" \
         "$(D update --restart always limited 2>&1)" "next start"
     contains "an update that asks for nothing this engine changes is refused" \
@@ -883,6 +887,10 @@ D rm -f source >/dev/null 2>&1
 contains "--mount type=bind refuses a source that is not there, where -v would make it" \
     "$(D run --rm --network none --mount "type=bind,source=$SCRATCH/not-there,target=/m" "$IMG" true 2>&1)" "bind source path does not exist"
 if "$B" run --rm "$IMG" true >/dev/null 2>&1; then
+    # A resolver file is a thing of a container with a network.
+    check "--dns, --dns-search and --dns-option are what the container's resolver is told" \
+        "$(D run --rm --dns 9.9.9.9 --dns 1.0.0.1 --dns-search example.test --dns-option ndots:2 "$IMG" cat /etc/resolv.conf 2>&1 | tr '\n' '|')" \
+        "nameserver 9.9.9.9|nameserver 1.0.0.1|search example.test|options ndots:2|"
     D network create --subnet 10.78.3.0/24 fixednet >/dev/null 2>&1
     D run -d --name fixed1 --network fixednet --ip 10.78.3.50 "$IMG" sleep 300 >/dev/null 2>&1
     contains "an address a container already has is not given to another" \

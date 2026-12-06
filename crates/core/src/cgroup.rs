@@ -93,6 +93,9 @@ fn statfs_magic(path: &str) -> Option<u64> {
 pub struct Limits {
     /// Bytes, to `memory.max`.
     pub memory: Option<u64>,
+    /// Bytes, to `memory.low`: what the container is left with when
+    /// the machine is short, before anyone unprotected is squeezed.
+    pub memory_low: Option<u64>,
     /// Fractional CPUs, to `cpu.max` as `"$((cpus*100000)) 100000"`.
     pub cpus: Option<f64>,
     /// Tasks — threads, not processes — to `pids.max`.
@@ -106,12 +109,15 @@ pub struct Limits {
 
 impl Limits {
     pub fn any(&self) -> bool {
-        self.memory.is_some() || self.cpus.is_some() || self.pids.is_some()
+        self.memory.is_some()
+            || self.memory_low.is_some()
+            || self.cpus.is_some()
+            || self.pids.is_some()
     }
     /// The controllers these limits need enabled.
     fn controllers(&self) -> Vec<&'static str> {
         let mut c = Vec::new();
-        if self.memory.is_some() {
+        if self.memory.is_some() || self.memory_low.is_some() {
             c.push("memory");
         }
         if self.cpus.is_some() {
@@ -329,6 +335,9 @@ impl Cgroup {
     /// Write the limits. Any requested limit that cannot be applied is an
     /// error, never a warning.
     pub fn apply(&self, limits: &Limits) -> Result<(), Error> {
+        if let Some(bytes) = limits.memory_low {
+            self.write_limit("memory", "memory.low", &bytes.to_string())?;
+        }
         if let Some(bytes) = limits.memory {
             self.write_limit("memory", "memory.max", &bytes.to_string())?;
             // Swap alone in v2, unlike v1's memsw which was memory+swap.

@@ -140,6 +140,9 @@ pub struct Config {
     pub rootfs: Option<String>,
     #[serde(default)]
     pub memory: Option<u64>,
+    /// `--memory-reservation`: memory it keeps when the machine is short.
+    #[serde(default)]
+    pub memory_reservation: Option<u64>,
     #[serde(default)]
     pub cpus: Option<f64>,
     #[serde(default)]
@@ -225,6 +228,16 @@ pub struct Config {
     /// written included. One, unless more are asked for.
     #[serde(default)]
     pub log_max_files: Option<u32>,
+    /// `--dns`: the resolvers the container asks, instead of the ones
+    /// this machine has.
+    #[serde(default)]
+    pub dns: Vec<String>,
+    /// `--dns-search`: the domains a short name is tried in.
+    #[serde(default)]
+    pub dns_search: Vec<String>,
+    /// `--dns-option`: resolver options, as `resolv.conf` writes them.
+    #[serde(default)]
+    pub dns_options: Vec<String>,
     /// `--init`: the container's first process is a small one of this
     /// engine's that runs the command as its child, passes signals on
     /// to it, and reaps what is orphaned to it - which the command, as
@@ -407,6 +420,7 @@ impl Config {
     pub fn limits(&self) -> Limits {
         Limits {
             memory: self.memory,
+            memory_low: self.memory_reservation,
             cpus: self.cpus,
             pids: self.pids,
             all_controllers: self.privileged,
@@ -499,7 +513,12 @@ impl Config {
     fn write_resolv_conf(&self, dir: &Path) -> std::io::Result<PathBuf> {
         let usable =
             |file: &str| usable_nameservers(&std::fs::read_to_string(file).unwrap_or_default());
-        let mut servers = usable("/etc/resolv.conf");
+        // The ones asked for, if any were: then this machine's are not
+        // consulted at all.
+        let mut servers = match self.dns.is_empty() {
+            true => usable("/etc/resolv.conf"),
+            false => self.dns.clone(),
+        };
         if servers.is_empty() {
             // systemd-resolved keeps the resolvers it forwards to in a
             // file of its own. They are the right answer, and on a
@@ -523,6 +542,12 @@ impl Config {
         }
         for s in &servers {
             body.push_str(&format!("nameserver {s}\n"));
+        }
+        if !self.dns_search.is_empty() {
+            body.push_str(&format!("search {}\n", self.dns_search.join(" ")));
+        }
+        if !self.dns_options.is_empty() {
+            body.push_str(&format!("options {}\n", self.dns_options.join(" ")));
         }
         let path = dir.join("resolv.conf");
         std::fs::write(&path, body)?;
@@ -1718,6 +1743,21 @@ pub fn signal(paths: &Paths, id: &str, signal: i32) -> Result<(), Error> {
 /// its answer. In exchange, `cat /etc/hosts` is the whole debugging
 /// story.
 pub fn refresh_network_hosts(paths: &Paths, _network: &str) {
+    // One at a time. This looks at every container and then writes
+    // what it saw; a container stopped and started again has two
+    // supervisors doing it at once - the old one on its way out and the
+    // new one on its way in - and whichever looked first could write
+    // last, leaving every peer without the container that had just
+    // come back. Under the lock, the one that writes last also looked
+    // last. Best effort: without the lock it is as it was.
+    let containers = paths.containers();
+    let _one_at_a_time = Lock::acquire(
+        &containers
+            .parent()
+            .unwrap_or(&containers)
+            .join("hosts.lock"),
+    )
+    .ok();
     // Every running container on a bridge: the networks it is on, with
     // its address on each, and every name it answers to. A container
     // may be on several, so one network's change is looked at as part
@@ -2045,6 +2085,10 @@ mod tests {
             join_net: None,
             join_ipc: None,
             stop_signal: None,
+            memory_reservation: None,
+            dns: Vec::new(),
+            dns_search: Vec::new(),
+            dns_options: Vec::new(),
             init: false,
             log_max_size: None,
             log_max_files: None,
