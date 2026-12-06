@@ -6568,7 +6568,11 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                         let key = format!("here-document-{n}");
                         let dir = staging.join(&key);
                         std::fs::create_dir_all(&dir)?;
-                        for (name, text) in inline {
+                        for (name, text, as_written) in inline {
+                            let text = match as_written {
+                                true => text.clone(),
+                                false => build::expand(text, &vars),
+                            };
                             std::fs::write(dir.join(name), text)
                                 .with_context(|| format!("writing the here-document {name}"))?;
                         }

@@ -794,6 +794,12 @@ RUN <<EOT
 # run as itself: \$0 is the file it was written to
 echo "ran as \$(basename "\$0" | cut -c1-14)" > /shebang
 EOT
+ARG GREETING=hello
+COPY <<filled <<"asis" /vars/
+\$GREETING there
+filled
+\$GREETING there
+asis
 COPY --exclude=*.log --exclude=**/skip.txt tree /tree
 COPY --parents tree/deep/kept.log tree/keep.txt /withdirs/
 RUN --mount=type=tmpfs,target=/scratch,size=1m sh -c 'echo gone-after > /scratch/f && cat /scratch/f > /was-there'
@@ -817,6 +823,8 @@ check "COPY --parents keeps the directories each source was named with" \
 check "a here-document that names its interpreter is run as a program, and leaves no file" \
     "$(mrun heredoc:1 sh -c 'cat /shebang; ls -a / | grep -c here-document')" "ran as .here-document
 0"
+check "a COPY here-document has its variables filled in, unless its word is quoted" \
+    "$(mrun heredoc:1 cat /vars/filled /vars/asis | tr '\n' '|')" 'hello there|$GREETING there|'
 HIST=$(cat "$RUSTAINER_IMAGE_ROOT"/images/*/config.json 2>/dev/null | tr -d '\n' | tr -s ' ')
 contains "the image records how it was made, an instruction a line" "$HIST" '"created_by": "RUN /bin/sh -c echo \"$TARGETPLATFORM\" > /platform"'
 contains "and which of them made no layer" "$HIST" '"created_by": "CMD cat /script /redirected /etc/app/app.conf /etc/app/other.conf /platform", "empty_layer": true'
