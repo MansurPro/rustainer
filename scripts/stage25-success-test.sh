@@ -837,7 +837,9 @@ check "docker logs gives only the stream that is asked for" \
 check "docker run -a stderr gets standard error and nothing else" \
     "$(timeout -s KILL 30 "$DOCKER" run --rm --network none -a stderr "$IMG" sh -c 'echo o; echo e >&2' 2>&1)" "e"
 contains "docker kill of a container that is not running is refused" "$(D kill quiet 2>&1)" "is not running"
-contains "docker inspect of nothing at all says there is no such thing" "$(D inspect nosuchthingatall 2>&1)" "No such object"
+# The words are the client's own, and their case has changed between versions.
+contains "docker inspect of nothing at all says there is no such thing" \
+    "$(D inspect nosuchthingatall 2>&1 | tr 'A-Z' 'a-z')" "no such object"
 check "the event for its end carries what it exited with" \
     "$(D events --since 5m --until "$(($(date +%s) + 1))" --filter container=quiet --filter event=die --format '{{.Actor.Attributes.exitCode}}' 2>&1 | tail -1)" "3"
 contains "docker rmi keeps an image a container was made from" "$(D commit quiet heldimage:1 >/dev/null 2>&1; D create --name holder2 --network none heldimage:1 true >/dev/null 2>&1; D rmi heldimage:1 2>&1)" "must be forced"
