@@ -3705,9 +3705,16 @@ impl Server {
             cmd.arg("--root").arg(root);
         }
         cmd.arg("build");
-        // ponytail: one name per build. `-t a -t b` tags the first; add
-        // the rest when the engine has a `tag` command to do it with.
-        let tag = req.param("t").filter(|t| is_name(t));
+        // `-t a -t b`: built under the first name, and given the rest
+        // once it is there.
+        let mut names = req
+            .query
+            .split('&')
+            .filter_map(|kv| kv.strip_prefix("t="))
+            .map(http::percent_decode)
+            .filter(|t| is_name(t));
+        let tag = names.next();
+        let more: Vec<String> = names.collect();
         if let Some(t) = &tag {
             cmd.arg("-t").arg(t);
         }
@@ -3773,10 +3780,19 @@ impl Server {
             say(json!({ "stream": text }))?;
         }
         if child.wait()?.success() {
-            match tag {
-                Some(t) => say(json!({ "stream": format!("Successfully tagged {t}\n") })),
-                None => Ok(()),
+            let Some(t) = tag else {
+                return Ok(());
+            };
+            say(json!({ "stream": format!("Successfully tagged {t}\n") }))?;
+            for other in &more {
+                let (code, _, err) = self.capture(&["tag", &t, other]);
+                if code != 0 {
+                    let why = String::from_utf8_lossy(&err).trim().to_owned();
+                    return say(json!({ "errorDetail": { "message": why }, "error": why }));
+                }
+                say(json!({ "stream": format!("Successfully tagged {other}\n") }))?;
             }
+            Ok(())
         } else {
             say(json!({ "errorDetail": { "message": last }, "error": last }))
         }

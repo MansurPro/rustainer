@@ -1039,11 +1039,16 @@ fn run_frontend(
         return Err(last);
     }
     v.done(build, "");
-    let digest = rustainer_image::Store::new(rustainer_image::Store::default_root())
-        .platform(platform)
-        .local(&name)
-        .map(|i| i.digest)
-        .unwrap_or_default();
+    let store =
+        rustainer_image::Store::new(rustainer_image::Store::default_root()).platform(platform);
+    // Every other name it was asked to have: `-t` given twice, or a
+    // Compose file's `tags`. The names arrive as one list.
+    for other in asked.name.split(',').skip(1).filter(|n| !n.is_empty()) {
+        store
+            .tag(&name, other)
+            .map_err(|e| format!("naming the image {other}: {e}"))?;
+    }
+    let digest = store.local(&name).map(|i| i.digest).unwrap_or_default();
     Ok(vec![
         ("containerimage.config.digest".to_owned(), digest.clone()),
         ("containerimage.digest".to_owned(), digest),
