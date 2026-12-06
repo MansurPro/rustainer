@@ -2069,13 +2069,44 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         // Given rather than allocated: a stack has to know every service's
         // address before it starts the first one, so it can write them
         // all into every container's /etc/hosts.
-        (true, Some(ip)) => Some(rustainer_core::net::Lease {
-            ip: ip
+        (true, Some(ip)) => {
+            let addr: std::net::Ipv4Addr = ip
                 .parse()
-                .with_context(|| format!("--ip {ip:?} is not an IPv4 address"))?,
-            prefix: net_def.prefix,
-            gateway: net_def.gateway,
-        }),
+                .with_context(|| format!("--ip {ip:?} is not an IPv4 address"))?;
+            // On the network it is asked for on, and nobody's already:
+            // two containers answering to one address is a fault that
+            // shows up as the wrong one answering, some of the time.
+            let mask = u32::MAX
+                .checked_shl(32 - u32::from(net_def.prefix))
+                .unwrap_or(0);
+            if u32::from(addr) & mask != u32::from(net_def.gateway) & mask {
+                bail!(
+                    "--ip {ip} is not on the network {}, which is {}/{}",
+                    net_def.name,
+                    std::net::Ipv4Addr::from(u32::from(net_def.gateway) & mask),
+                    net_def.prefix
+                );
+            }
+            if addr == net_def.gateway {
+                bail!("--ip {ip} is the address of the network's own gateway");
+            }
+            let holder = paths.list().unwrap_or_default().into_iter().find(|other| {
+                State::load(paths, other)
+                    .is_ok_and(|s| matches!(s.observed_status(), Status::Running | Status::Created))
+                    && Config::load(paths, other).is_ok_and(|c| {
+                        c.ip.as_deref() == Some(ip.as_str())
+                            || c.extra_networks.iter().any(|a| a.ip == *ip)
+                    })
+            });
+            if let Some(holder) = holder {
+                bail!("--ip {ip} is already in use, by the container {holder}");
+            }
+            Some(rustainer_core::net::Lease {
+                ip: addr,
+                prefix: net_def.prefix,
+                gateway: net_def.gateway,
+            })
+        }
         (true, None) => Some(
             rustainer_core::net::allocate_in(&paths_root(paths), &net_def)
                 .context("allocating an address for the container")?,

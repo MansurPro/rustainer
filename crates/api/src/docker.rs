@@ -274,9 +274,19 @@ fn docker_event(e: &Value) -> Value {
     };
     let id = e["id"].as_str().unwrap_or("");
     let when = e["at"].as_u64().unwrap_or(0);
+    let mut attributes = json!({ "name": id });
+    // What it exited with, which is what a client following a project
+    // prints: killed by a signal is 128 and the signal, as a shell has it.
+    if kind == "die" {
+        let code = e["detail"]["exit"]
+            .as_i64()
+            .or(e["detail"]["signal"].as_i64().map(|s| 128 + s))
+            .unwrap_or(0);
+        attributes["exitCode"] = json!(code.to_string());
+    }
     json!({
         "Type": ty, "Action": action, "scope": "local",
-        "Actor": { "ID": id, "Attributes": { "name": id } },
+        "Actor": { "ID": id, "Attributes": attributes },
         "status": action, "id": id,
         "time": when, "timeNano": when * 1_000_000_000,
     })
@@ -508,16 +518,24 @@ fn networks_of(cfg: Option<&Config>, note: Option<&Value>) -> Value {
     let mut out = serde_json::Map::new();
     let ip = cfg.and_then(|c| c.ip.clone()).unwrap_or_default();
     let aliases = cfg.map(|c| c.aliases.clone()).unwrap_or_default();
+    // Where it leads and how wide it is, for a network that has both.
+    let shape = |n: &rustainer_core::net::Network| (n.gateway.to_string(), n.prefix);
+    let (gateway, prefix) = match cfg {
+        Some(c) if c.bridge => shape(&c.network.clone().unwrap_or_default()),
+        _ => (String::new(), 0),
+    };
     out.insert(
         first.clone(),
-        json!({ "NetworkID": first, "IPAddress": ip, "Aliases": aliases }),
+        json!({ "NetworkID": first, "IPAddress": ip, "Aliases": aliases,
+                "Gateway": gateway, "IPPrefixLen": prefix }),
     );
     match cfg {
         Some(c) => {
             for a in &c.extra_networks {
                 out.insert(
                     a.network.name.clone(),
-                    json!({ "NetworkID": a.network.name, "IPAddress": a.ip, "Aliases": aliases }),
+                    json!({ "NetworkID": a.network.name, "IPAddress": a.ip, "Aliases": aliases,
+                            "Gateway": shape(&a.network).0, "IPPrefixLen": shape(&a.network).1 }),
                 );
             }
         }
@@ -894,13 +912,23 @@ impl Server {
                         !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '+')
                     })
                     .unwrap_or_else(|| "KILL".into());
+                let running = State::load(&self.paths, id).is_ok_and(|st| {
+                    matches!(st.observed_status(), Status::Running | Status::Created)
+                });
+                if !running {
+                    return Some(fail(stream, 409, &format!("Container {id} is not running")));
+                }
                 self.docker_simple(stream, id, &["kill", "--signal", &signal, id])
             }
             ("POST", ["containers", id, "restart"]) => {
                 let t = self.stop_time(req, id);
                 self.docker_simple(stream, id, &["restart", "--time", &t, id])
             }
-            ("POST", ["containers", id, "wait"]) => self.docker_wait(stream, id),
+            ("POST", ["containers", id, "wait"]) => self.docker_wait(
+                stream,
+                id,
+                req.param("condition").as_deref() == Some("removed"),
+            ),
             ("POST", ["containers", id, "attach"]) => self.docker_attach(stream, req, id),
             ("POST", ["containers" | "exec", id, "resize"]) => {
                 let size = |k| req.param(k).and_then(|v| v.parse::<u16>().ok());
@@ -1008,6 +1036,13 @@ impl Server {
             }
             ("POST", ["containers", id, "pause"]) => self.docker_simple(stream, id, &["pause", id]),
             ("POST", ["containers", id, "unpause"]) => {
+                let paused = State::load(&self.paths, id)
+                    .ok()
+                    .and_then(|st| st.init_pid)
+                    .is_some_and(|p| rustainer_core::cgroup::frozen(p, id));
+                if !paused {
+                    return Some(fail(stream, 409, &format!("Container {id} is not paused")));
+                }
                 self.docker_simple(stream, id, &["unpause", id])
             }
             ("GET" | "HEAD" | "PUT", ["containers", id, "archive"]) => {
@@ -1324,6 +1359,51 @@ impl Server {
             }
             ("DELETE", ["images", rest @ ..]) if !rest.is_empty() => {
                 let name = rest.join("/");
+                // An image a container was made from is kept unless
+                // forced - and one a running container was made from
+                // is kept even then, as Docker keeps it. Only when this
+                // is the image's last name: another still holds it.
+                let store = Store::new(Store::default_root());
+                if let Some(image) = store.local(&name) {
+                    let names = store
+                        .list()
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|(_, d)| d.trim() == image.digest)
+                        .count();
+                    let users: Vec<(String, bool)> = self
+                        .docker_ps(true)
+                        .iter()
+                        .filter(|c| {
+                            c["Image"]
+                                .as_str()
+                                .and_then(|i| store.local(i))
+                                .is_some_and(|i| i.digest == image.digest)
+                        })
+                        .map(|c| {
+                            let who = c["Names"][0].as_str().unwrap_or("").trim_start_matches('/');
+                            (
+                                who.to_owned(),
+                                c["State"] == "running" || c["State"] == "paused",
+                            )
+                        })
+                        .collect();
+                    let forced = truthy(req.param("force"));
+                    if let Some((who, running)) = users
+                        .iter()
+                        .find(|(_, running)| names <= 1 && (*running || !forced))
+                    {
+                        let why = match running {
+                            true => format!(
+                                "conflict: unable to remove {name} (cannot be forced) - image is being used by running container {who}"
+                            ),
+                            false => format!(
+                                "conflict: unable to remove {name} (must be forced) - image is being used by stopped container {who}"
+                            ),
+                        };
+                        return Some(fail(stream, 409, &why));
+                    }
+                }
                 let (code, _, err) = self.capture(&["rmi", &name]);
                 match code {
                     0 => ok(stream, 200, &json!([{ "Untagged": name }])),
@@ -1416,9 +1496,26 @@ impl Server {
                         ),
                     ));
                 }
-                let warning = match spec["EnableIPv6"] == true {
-                    true => "rustainer does not implement IPv6 networks: this one is IPv4 only",
-                    false => "",
+                let ipam = &spec["IPAM"]["Config"][0];
+                let warning = match () {
+                    () if spec["EnableIPv6"] == true => {
+                        "rustainer does not implement IPv6 networks: this one is IPv4 only"
+                    }
+                    () if ipam["IPRange"].as_str().is_some_and(|r| !r.is_empty()) => {
+                        "rustainer does not implement --ip-range: addresses come from the whole subnet"
+                    }
+                    // The gateway is the subnet's first address here.
+                    () if ipam["Gateway"].as_str().is_some_and(|g| {
+                        !g.is_empty()
+                            && !ipam["Subnet"].as_str().is_some_and(|s| {
+                                s.rsplit_once('.')
+                                    .is_some_and(|(net, _)| g == format!("{net}.1"))
+                            })
+                    }) =>
+                    {
+                        "rustainer does not implement --gateway: the gateway is the subnet's first address"
+                    }
+                    () => "",
                 };
                 let mut args = vec!["network", "create", name];
                 if spec["Internal"] == true {
@@ -1589,6 +1686,12 @@ impl Server {
                     _ => fail(stream, 409, &err),
                 }
             }
+            // `docker inspect NAME` asks for it as each kind of thing in
+            // turn. There are no plugins, so none is called that - which
+            // is "no such", and lets the client say so.
+            ("GET", ["plugins", name, "json"]) => {
+                fail(stream, 404, &format!("plugin {name} not found"))
+            }
             (method, _) => fail(
                 stream,
                 501,
@@ -1725,7 +1828,11 @@ impl Server {
             "Architecture": arch(),
             "KernelVersion": sys["kernel"],
             "NCPU": std::thread::available_parallelism().map_or(1, |n| n.get()),
-            "MemTotal": 0,
+            // The first line of /proc/meminfo, which is in kilobytes.
+            "MemTotal": std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|m| m.lines().next()?.split_whitespace().nth(1)?.parse::<u64>().ok())
+                .map_or(0, |kb| kb * 1024),
             "DockerRootDir": Store::default_root().display().to_string(),
             "Swarm": self.swarm_info(),
             "Warnings": ["This is rustainer answering the Docker API; not every call is implemented."],
@@ -1871,6 +1978,27 @@ impl Server {
                 409,
                 &format!("Conflict. The container name \"/{id}\" is already in use"),
             );
+        }
+        // `--mount type=bind` names something that has to be there.
+        // (`-v` is the one that makes a missing directory; this is the
+        // one that was written to refuse.)
+        for m in spec["HostConfig"]["Mounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if m["Type"] == "bind"
+                && let Some(source) = m["Source"].as_str()
+                && !std::path::Path::new(source).exists()
+            {
+                return fail(
+                    stream,
+                    400,
+                    &format!(
+                        "invalid mount config for type \"bind\": bind source path does not exist: {source}"
+                    ),
+                );
+            }
         }
         // `container:` followed by an id, as Compose writes
         // `network_mode: service:web`: the engine knows names.
@@ -2428,9 +2556,35 @@ impl Server {
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         let (code, _, err) = self.capture(&args);
-        match code {
-            0 => empty(stream, 204),
-            _ => fail(stream, 500, &String::from_utf8_lossy(&err)),
+        if code == 0 {
+            return empty(stream, 204);
+        }
+        // It never became a container. Whoever is waiting on it has to
+        // be told, or waits for ever: one made to be removed when it
+        // ends is removed now, and any other is marked as having failed.
+        let mut spec = spec;
+        if spec["HostConfig"]["AutoRemove"] == true {
+            let _ = std::fs::remove_file(self.note_path(id));
+            self.drop_anonymous(Some(&spec));
+        } else {
+            spec["Failed"] = json!(code.max(1));
+            let _ = std::fs::write(self.note_path(id), spec.to_string());
+        }
+        let why = String::from_utf8_lossy(&err).trim().to_owned();
+        // Said the way a client looks for it: `docker run` exits 127
+        // for a command that is not there, and tells it by these words.
+        let missing = [
+            "was not found in",
+            "is not in the container's PATH",
+            "No such file",
+        ];
+        match missing.iter().any(|m| why.contains(m)) {
+            true => fail(
+                stream,
+                400,
+                &format!("executable file not found in $PATH: {why}"),
+            ),
+            false => fail(stream, 500, &why),
         }
     }
 
@@ -2494,7 +2648,12 @@ impl Server {
     /// asks this first and does not go on until the headers arrive, so
     /// holding the whole response back until the exit means the
     /// container it is waiting on never starts.
-    fn docker_wait(&self, stream: &mut TcpStream, id: &str) -> std::io::Result<()> {
+    fn docker_wait(
+        &self,
+        stream: &mut TcpStream,
+        id: &str,
+        until_removed: bool,
+    ) -> std::io::Result<()> {
         if !self.paths.dir(id).exists() && !self.note_path(id).exists() {
             return fail(stream, 404, &format!("No such container: {id}"));
         }
@@ -2547,6 +2706,10 @@ impl Server {
                         }
                     }
                     break json!({ "StatusCode": code });
+                }
+                // Gone, which is what was being waited for.
+                Err(_) if until_removed && !self.note_path(id).exists() => {
+                    break json!({ "StatusCode": 0 });
                 }
                 Err(_) if seen || !self.note_path(id).exists() => {
                     break json!({ "StatusCode": 0,
@@ -2617,10 +2780,19 @@ impl Server {
         };
         stream.write_all(head.as_bytes())?;
         stream.flush()?;
-        let files = [
-            (1u8, self.paths.stdout_log(id)),
-            (2u8, self.paths.stderr_log(id)),
-        ];
+        // Only what was asked for. A client that asked for one of the
+        // two has nowhere to put the other, and one of them falls over
+        // when handed it. Neither named means both.
+        let asked = |name: &str| truthy(req.param(name));
+        let both = !asked("stdout") && !asked("stderr");
+        let files: Vec<(u8, PathBuf)> = [
+            (1u8, "stdout", self.paths.stdout_log(id)),
+            (2u8, "stderr", self.paths.stderr_log(id)),
+        ]
+        .into_iter()
+        .filter(|(_, name, _)| both || asked(name))
+        .map(|(kind, _, path)| (kind, path))
+        .collect();
         let mut at = [0u64; 2];
         if !replay {
             for (i, (_, path)) in files.iter().enumerate() {
@@ -2869,6 +3041,9 @@ impl Server {
                 "Labels": labels_of(note.as_ref()),
             },
             "RestartCount": st.as_ref().map_or(0, |s| s.restarts),
+            "Driver": "overlayfs",
+            "Platform": "linux",
+            "LogPath": self.paths.stdout_log(id).display().to_string(),
             "HostConfig": note.as_ref().map(|n| n["HostConfig"].clone()).unwrap_or(json!({})),
             "NetworkSettings": {
                 "IPAddress": ip,
@@ -3463,7 +3638,12 @@ impl Server {
         id: &str,
     ) -> std::io::Result<()> {
         if !self.paths.dir(id).exists() {
-            return fail(stream, 404, &format!("No such container: {id}"));
+            return match self.note_path(id).exists() {
+                // Made and not started: there, but with nothing running
+                // to join.
+                true => fail(stream, 409, &format!("Container {id} is not running")),
+                false => fail(stream, 404, &format!("No such container: {id}")),
+            };
         }
         let mut spec: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
         if spec["Cmd"].as_array().is_none_or(Vec::is_empty) {
@@ -3977,8 +4157,16 @@ impl Server {
             if let Some(root) = &self.root_arg {
                 cmd.arg("--root").arg(root);
             }
+            cmd.arg("import");
+            for change in req
+                .query
+                .split('&')
+                .filter_map(|kv| kv.strip_prefix("changes="))
+            {
+                cmd.arg(format!("--change={}", http::percent_decode(change)));
+            }
             let mut child = cmd
-                .args(["import", "-", &name])
+                .args(["-", &name])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
