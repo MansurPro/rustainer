@@ -1110,6 +1110,10 @@ anyone passing them, and `FROM --platform=$BUILDPLATFORM` is taken where
 it names the platform the build is for - a stage for some other machine
 is refused rather than quietly built for this one.
 
+`COPY --exclude=<pattern>` leaves out what the pattern names beneath the
+source (`**` for any depth), and `COPY --parents` keeps the directories
+each source was named with.
+
 The rest of the language: `COPY --chown=app:app --chmod=755` (names are
 looked up in the image being built), `ADD` of a local `.tar`/`.tar.gz`
 unpacks it, `SHELL`, `MAINTAINER`, and `RUN --mount=type=cache,target=…`,

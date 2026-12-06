@@ -6553,7 +6553,13 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                 unpack,
                 inline,
                 checksum,
+                exclude,
+                parents,
             } => {
+                if !exclude.is_empty() && from.is_some() {
+                    cleanup_staging();
+                    bail!("COPY --exclude with --from is not implemented: copy, then remove");
+                }
                 // Here-documents: written out, and copied from there
                 // as from a directory given by name.
                 let from = &match inline.is_empty() {
@@ -6724,6 +6730,17 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                         None => src.is_dir(),
                     };
                     let target = match src.file_name() {
+                        // With its directories: where it was in the
+                        // context, or in what it is copied from.
+                        // ponytail: the whole path is kept - a `/./` in
+                        // the source, to keep only what follows it, is
+                        // not read.
+                        _ if *parents => {
+                            let root = context.canonicalize().unwrap_or_else(|_| context.clone());
+                            layer_dir
+                                .join(&rel)
+                                .join(src.strip_prefix(&root).unwrap_or(src))
+                        }
                         Some(name) if into_dir && !is_dir => layer_dir.join(&rel).join(name),
                         _ => layer_dir.join(&rel),
                     };
@@ -6732,7 +6749,10 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                         None if *unpack && build::is_archive(src) => {
                             build::unpack(src, &layer_dir.join(&rel))
                         }
-                        None => build::copy_into(src, &target, Some(&ignore)),
+                        None if exclude.is_empty() => build::copy_into(src, &target, Some(&ignore)),
+                        None => {
+                            build::copy_into(src, &target, Some(&ignore.excluding(src, exclude)))
+                        }
                     }
                     .with_context(|| format!("copying {} into the image", src.display()))?;
                     // Only what was copied: the directories above it

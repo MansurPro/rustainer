@@ -290,9 +290,13 @@ pub fn glob(pattern: &str, path: &str) -> bool {
 ///
 /// A line names a path or anything beneath it, the last line that
 /// matches decides, and `!` turns a line into "keep this after all".
+#[derive(Clone)]
 pub struct Ignore {
     root: PathBuf,
     rules: Vec<(bool, String)>,
+    /// `COPY --exclude`: patterns, and what they are written against -
+    /// the source being copied, where the file's are the context.
+    excluded: Vec<(PathBuf, String)>,
 }
 
 impl Ignore {
@@ -310,7 +314,21 @@ impl Ignore {
         Self {
             root: context.to_path_buf(),
             rules,
+            excluded: Vec::new(),
         }
+    }
+
+    /// The same, leaving out as well what one `COPY --exclude` names
+    /// beneath `source`.
+    pub fn excluding(&self, source: &Path, patterns: &[String]) -> Self {
+        let mut also = self.clone();
+        let within = match source.is_dir() {
+            true => source.to_path_buf(),
+            false => source.parent().unwrap_or(source).to_path_buf(),
+        };
+        also.excluded
+            .extend(patterns.iter().map(|p| (within.clone(), p.clone())));
+        also
     }
 
     fn keeps_something(&self) -> bool {
@@ -318,19 +336,27 @@ impl Ignore {
     }
 
     pub fn skips(&self, path: &Path) -> bool {
+        let named = |rel: &str, pattern: &str| {
+            // The path itself or any directory above it.
+            rel.match_indices('/')
+                .map(|(i, _)| &rel[..i])
+                .chain([rel])
+                .any(|prefix| glob(pattern, prefix))
+        };
+        if self.excluded.iter().any(|(within, pattern)| {
+            path.strip_prefix(within).is_ok_and(|rel| {
+                !rel.as_os_str().is_empty() && named(&rel.to_string_lossy(), pattern)
+            })
+        }) {
+            return true;
+        }
         let Ok(rel) = path.strip_prefix(&self.root) else {
             return false;
         };
         let rel = rel.to_string_lossy();
         let mut skipped = false;
         for (keep, pattern) in &self.rules {
-            // The path itself or any directory above it.
-            let hit = rel
-                .match_indices('/')
-                .map(|(i, _)| &rel[..i])
-                .chain([&rel[..]])
-                .any(|prefix| glob(pattern, prefix));
-            if hit {
+            if named(&rel, pattern) {
                 skipped = !keep;
             }
         }
