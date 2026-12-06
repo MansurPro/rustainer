@@ -241,9 +241,22 @@ check "and the name goes with it" \
 refuses "the network it was started on cannot be taken away" "cannot be taken away" \
     "$B" network disconnect front outer
 refuses "a network a container was added to cannot be removed under it" "still on" "$B" network rm back
-"$B" stop -t 1 both >/dev/null 2>&1; "$B" start both >/dev/null 2>&1
+STOPPED=$("$B" stop -t 1 both 2>&1); STARTED=$("$B" start both 2>&1)
 sleep 0.5
-check "started again, it is on both networks as before" "$(again inner both)" "from-both"
+BACK=$(again inner both)
+check "started again, it is on both networks as before" "$BACK" "from-both"
+# This has failed on CI and never here, with nothing to say why. If it
+# does again, say everything that could tell: what stop and start
+# answered, what the container is, its interfaces, and what its peer
+# has been told its name is.
+if [ "$BACK" != "from-both" ]; then
+    echo "    stop said: $STOPPED"
+    echo "    start said: $STARTED"
+    echo "    ps: $("$B" ps -a 2>&1 | grep -E '^(both|inner|outer) ' | tr -s ' ' | tr '\n' ';')"
+    echo "    both's interfaces: $(timeout 20 "$B" exec both sh -c 'ip -4 -o addr | cut -d" " -f2,7 | tr "\n" ";"' 2>&1)"
+    echo "    inner's hosts: $(timeout 20 "$B" exec inner sh -c 'grep -v localhost /etc/hosts | tr "\n" ";"' 2>&1)"
+    echo "    asked again now: $(again inner both)"
+fi
 "$B" stop -t 1 outer >/dev/null 2>&1
 "$B" network connect back outer >/dev/null 2>&1
 "$B" start outer >/dev/null 2>&1
