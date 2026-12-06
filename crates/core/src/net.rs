@@ -31,6 +31,7 @@ const RTM_DELLINK: u16 = 17;
 const RTM_NEWADDR: u16 = 20;
 const RTM_NEWROUTE: u16 = 24;
 
+const IFLA_ADDRESS: u16 = 1;
 const IFLA_IFNAME: u16 = 3;
 const IFLA_MASTER: u16 = 10;
 const IFLA_LINKINFO: u16 = 18;
@@ -476,6 +477,7 @@ pub fn container_messages(lease: &Lease) -> Vec<Message> {
     // RTA_OIF is the last attribute, and its value is the last four bytes.
     let route_index_at = route.len() - 4;
     vec![
+        (set_mac_index(0, mac_for(lease.ip)), INDEX_AT),
         (link_up_index(0), INDEX_AT),
         (add_address(0, lease.ip, lease.prefix), INDEX_AT),
         (route, route_index_at),
@@ -492,6 +494,37 @@ pub fn container_messages(lease: &Lease) -> Vec<Message> {
 pub fn index_of(name: &std::ffi::CStr) -> Option<u32> {
     let n = unsafe { libc::if_nametoindex(name.as_ptr()) };
     (n != 0).then_some(n)
+}
+
+/// The hardware address an interface with this IP address is given:
+/// `02:42` and the address, as Docker has it.
+///
+/// Made from the address so that it is the same every time. A veth is
+/// born with a random one, and a container stopped and started again
+/// came back with its old IP and a new MAC - while every peer that had
+/// just spoken to it still held the old MAC for that IP, and kept
+/// sending there for as long as its neighbour entry stayed fresh. The
+/// container was up, named and addressed, and unreachable for seconds.
+pub fn mac_for(ip: Ipv4Addr) -> [u8; 6] {
+    let o = ip.octets();
+    [0x02, 0x42, o[0], o[1], o[2], o[3]]
+}
+
+/// `ip link set <name> address <mac>`.
+pub fn set_mac(name: &str, mac: [u8; 6]) -> Vec<u8> {
+    let mut m = Msg::new(RTM_NEWLINK, 0);
+    m.raw(&ifinfomsg(0, 0, 0));
+    m.attr(IFLA_IFNAME, cname(name).as_bytes());
+    m.attr(IFLA_ADDRESS, &mac);
+    m.finish()
+}
+
+/// The same, by index: for the child, which patches the index in.
+fn set_mac_index(index: u32, mac: [u8; 6]) -> Vec<u8> {
+    let mut m = Msg::new(RTM_NEWLINK, 0);
+    m.raw(&ifinfomsg(index as i32, 0, 0));
+    m.attr(IFLA_ADDRESS, &mac);
+    m.finish()
 }
 
 fn link_up_index(index: u32) -> Vec<u8> {
@@ -620,14 +653,23 @@ mod tests {
     }
 
     #[test]
-    fn the_container_gets_exactly_three_messages() {
+    fn the_container_gets_exactly_four_messages() {
         let lease = Lease {
             ip: Ipv4Addr::new(172, 30, 0, 5),
             prefix: 16,
             gateway: GATEWAY,
         };
         let msgs = container_messages(&lease);
-        assert_eq!(msgs.len(), 3, "link up, address, default route");
+        assert_eq!(
+            msgs.len(),
+            4,
+            "hardware address, link up, address, default route"
+        );
+        assert_eq!(mac_for(lease.ip), [0x02, 0x42, 172, 30, 0, 5]);
+        assert_eq!(
+            &msgs[0].0[msgs[0].0.len() - 8..msgs[0].0.len() - 2],
+            &mac_for(lease.ip)
+        );
         for (m, at) in &msgs {
             assert_eq!(header_len(m) as usize, m.len());
             assert!(

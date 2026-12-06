@@ -1618,6 +1618,8 @@ pub fn attach(pid: i32, a: &Attached) -> Result<(), Error> {
     let configured = (|| -> Result<(), sys::Error> {
         let nl = net::Netlink::open()?;
         let index = net::index_of(&path(peer.clone())?).ok_or(sys::Error::NODEV)?;
+        // Before it is up, so nothing ever hears the random one.
+        nl.request(&net::set_mac(&peer, net::mac_for(ip)))?;
         nl.request(&net::link_up(&peer))?;
         nl.request(&net::add_address(index, ip, a.network.prefix))
     })();

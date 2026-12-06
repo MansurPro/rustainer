@@ -241,10 +241,18 @@ check "and the name goes with it" \
 refuses "the network it was started on cannot be taken away" "cannot be taken away" \
     "$B" network disconnect front outer
 refuses "a network a container was added to cannot be removed under it" "still on" "$B" network rm back
+# Its hardware addresses are made from its IP addresses, so they are
+# the same when it comes back. With a random one each time, a peer that
+# had just spoken to it kept sending to the old one for seconds.
+MACS='for i in eth0 eth1; do printf "%s=%s " "$(ip -4 -o addr show $i | sed "s/.*inet \([0-9.]*\).*/\1/")" "$(cat /sys/class/net/$i/address)"; done'
+MACS_BEFORE=$(timeout 30 "$B" exec both sh -c "$MACS" 2>&1)
+check "each interface's hardware address is made from its IP address" \
+    "$(echo "$MACS_BEFORE" | tr ' ' '\n' | awk -F= 'NF==2 { split($1, o, "."); printf "%s ", ($2 == sprintf("02:42:%02x:%02x:%02x:%02x", o[1], o[2], o[3], o[4])) ? "made" : $0 }')" "made made "
 STOPPED=$("$B" stop -t 1 both 2>&1); STARTED=$("$B" start both 2>&1)
 sleep 0.5
 BACK=$(again inner both)
 check "started again, it is on both networks as before" "$BACK" "from-both"
+check "and has the hardware addresses it had" "$(timeout 30 "$B" exec both sh -c "$MACS" 2>&1)" "$MACS_BEFORE"
 # This has failed on CI and never here, with nothing to say why. If it
 # does again, say everything that could tell: what stop and start
 # answered, what the container is, its interfaces, and what its peer
