@@ -83,7 +83,7 @@ fn passwd_gid_of_uid(passwd: &str, uid: u32) -> Option<u32> {
 }
 
 /// `name:x:gid:members` - the gid of one `/etc/group` entry.
-fn group_lookup(group: &str, name: &str) -> Option<u32> {
+pub fn group_lookup(group: &str, name: &str) -> Option<u32> {
     group.lines().find_map(|l| {
         let mut f = l.split(':');
         (f.next()? == name).then_some(())?;

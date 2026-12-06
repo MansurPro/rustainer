@@ -428,6 +428,11 @@ struct RunArgs {
     #[arg(long = "dns-option", value_name = "OPTION")]
     dns_option: Vec<String>,
 
+    /// A group for the container's user to be in besides its own, by
+    /// number or by a name the image has. Repeatable.
+    #[arg(long = "group-add", value_name = "GROUP")]
+    group_add: Vec<String>,
+
     /// Run a small first process that reaps what is orphaned to it and
     /// passes signals on, with the command as its child.
     #[arg(long)]
@@ -787,6 +792,7 @@ fn cmd_model(paths: &Paths, cmd: ModelCmd) -> Result<ExitCode> {
                     init: false,
                     memory_reservation: None,
                     cpu_shares: None,
+                    group_add: Vec::new(),
                     dns: Vec::new(),
                     dns_search: Vec::new(),
                     dns_option: Vec::new(),
@@ -874,6 +880,7 @@ fn cmd_kube(paths: &Paths, cmd: KubeCmd) -> Result<ExitCode> {
                     init: false,
                     memory_reservation: None,
                     cpu_shares: None,
+                    group_add: Vec::new(),
                     dns: Vec::new(),
                     dns_search: Vec::new(),
                     dns_option: Vec::new(),
@@ -2269,7 +2276,7 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
     let (restart_policy, restart_max) = supervise::RestartPolicy::parse(&args.restart)
         .map_err(|e| anyhow::anyhow!("--restart: {e}"))?;
 
-    let config = Config {
+    let mut config = Config {
         id: id.clone(),
         exe: exe.to_string_lossy().into_owned(),
         argv: command
@@ -2474,6 +2481,31 @@ fn cmd_run(paths: &Paths, args: RunArgs) -> Result<ExitCode> {
         seccomp_unconfined,
         privileged: args.privileged,
     };
+    // `--group-add`: groups besides the user's own, by number or by a
+    // name in the container's /etc/group. Root, when no user was named.
+    if !args.group_add.is_empty() {
+        let known = read_from_layers(&search, "etc/group");
+        let mut more = Vec::new();
+        for g in &args.group_add {
+            more.push(
+                g.parse::<u32>()
+                    .ok()
+                    .or_else(|| security::group_lookup(&known, g))
+                    .with_context(|| {
+                        format!("--group-add {g:?} is not a number or a group the image has")
+                    })?,
+            );
+        }
+        config
+            .user
+            .get_or_insert(UserSpec {
+                uid: 0,
+                gid: 0,
+                groups: Vec::new(),
+            })
+            .groups
+            .extend(more);
+    }
     if let Some(c) = config.cpus
         && c <= 0.0
     {
@@ -6994,6 +7026,7 @@ fn build_image(paths: &Paths, args: BuildArgs) -> Result<(String, usize, usize)>
                     init: false,
                     memory_reservation: None,
                     cpu_shares: None,
+                    group_add: Vec::new(),
                     dns: Vec::new(),
                     dns_search: Vec::new(),
                     dns_option: Vec::new(),

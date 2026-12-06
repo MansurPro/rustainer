@@ -2101,11 +2101,6 @@ impl Server {
         let mut out = Vec::new();
         for (key, flag, instead) in [
             (
-                "GroupAdd",
-                "--group-add",
-                "the user has only its own groups",
-            ),
-            (
                 "CpusetCpus",
                 "--cpuset-cpus",
                 "the container may run on any CPU",
@@ -2484,6 +2479,7 @@ impl Server {
             a.push("--init".into());
         }
         for (key, flag) in [
+            ("GroupAdd", "--group-add"),
             ("Dns", "--dns"),
             ("DnsSearch", "--dns-search"),
             ("DnsOptions", "--dns-option"),
