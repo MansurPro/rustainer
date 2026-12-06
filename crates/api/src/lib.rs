@@ -550,7 +550,18 @@ pub fn container_stats(paths: &Paths, id: &str) -> Value {
             "memory_current": read("memory.current").and_then(|s| s.parse::<u64>().ok()),
             "memory_max": read("memory.max"),
             "memory_peak": read("memory.peak").and_then(|s| s.parse::<u64>().ok()),
-            "pids_current": read("pids.current").and_then(|s| s.parse::<u64>().ok()),
+            // Counted by the kernel where the pids controller is on;
+            // counted here, from the list of them, where it is not -
+            // but only in a cgroup that is this container's alone. One
+            // it shares with its user's whole session counts those too.
+            "pids_current": read("pids.current")
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| {
+                    let own = dir.file_name().is_some_and(|n| n.to_string_lossy().contains(id));
+                    read("cgroup.procs")
+                        .filter(|_| own)
+                        .map(|p| p.lines().count() as u64)
+                }),
             "pids_max": read("pids.max"),
             "cpu_usec": cpu_usec,
             // Cumulative since the container started, like the CPU

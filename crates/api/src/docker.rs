@@ -3005,6 +3005,25 @@ impl Server {
             .as_ref()
             .and_then(|n| n["Image"].as_str())
             .unwrap_or("");
+        // What it runs with: the image's own variables, and over them
+        // the ones it was given.
+        let given: Vec<String> = note
+            .as_ref()
+            .and_then(|n| n["Env"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.as_str().map(str::to_owned))
+            .collect();
+        let name_of = |e: &str| e.split('=').next().unwrap_or("").to_owned();
+        let mut env: Vec<String> = Some(image)
+            .filter(|i| !i.is_empty())
+            .and_then(|i| Store::new(Store::default_root()).local(i))
+            .map(|i| i.env)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| !given.iter().any(|g| name_of(g) == name_of(e)))
+            .collect();
+        env.extend(given);
         let mut out = json!({
             "Id": docker_id(id, note.as_ref()),
             "Name": format!("/{id}"),
@@ -3030,7 +3049,7 @@ impl Server {
             "Config": {
                 "Image": image,
                 "Cmd": command,
-                "Env": note.as_ref().map(|n| n["Env"].clone()).unwrap_or(json!([])),
+                "Env": env,
                 "Hostname": st.as_ref().and_then(|s| s.hostname.clone()).unwrap_or_default(),
                 // Whether it has a terminal and takes input: `docker start
                 // -ai` asks before it decides what to attach.
